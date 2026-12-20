@@ -20,7 +20,14 @@ try {
   run(npm, ["install", "--omit=peer", "--no-audit", "--no-fund", join(tmp, pack.filename)], tmp);
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   const installed = join(tmp, "node_modules", ...pkg.name.split("/"));
-  assert(existsSync(join(installed, "extensions/vorlesen/play.ps1")));
+  for (const file of ["index.ts", "settings.ts", "speech.ts", "pane.ts", "play.ps1"]) {
+    assert(existsSync(join(installed, "extensions/vorlesen", file)), `Missing ${file}`);
+  }
+  assert(
+    existsSync(join(tmp, "node_modules/google-auth-library/package.json")) ||
+    existsSync(join(installed, "node_modules/google-auth-library/package.json")),
+    "Missing google-auth-library"
+  );
   const piManifest = join(run(npm, ["root", "-g"], tmp), "@earendil-works/pi-coding-agent/package.json");
   const bin = JSON.parse(readFileSync(piManifest, "utf8")).bin;
   const cli = resolve(dirname(piManifest), typeof bin === "string" ? bin : bin.pi);

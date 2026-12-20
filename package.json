@@ -1,7 +1,7 @@
 {
   "name": "@nilskluewer/pi-read-aloud",
   "version": "0.1.0",
-  "description": "Read Pi coding agent replies aloud on Windows with Gemini text-to-speech. Use /read-aloud or /vorlesen to toggle speech and adjust playback speed.",
+  "description": "Gemini text-to-speech (TTS) for Pi on Windows. Read finished replies aloud through the Gemini Developer API or Google Cloud (Vertex AI).",
   "type": "module",
   "license": "MIT",
   "author": {
@@ -22,6 +22,8 @@
     "tts",
     "speech-synthesis",
     "gemini",
+    "google-cloud",
+    "vertex-ai",
     "windows"
   ],
   "repository": {
@@ -33,8 +35,7 @@
     "url": "https://github.com/nilskluewer/pi-read-aloud/issues"
   },
   "files": [
-    "extensions/vorlesen/index.ts",
-    "extensions/vorlesen/play.ps1",
+    "extensions/vorlesen",
     "README.md",
     "LICENSE"
   ],
@@ -42,6 +43,9 @@
     "extensions": [
       "./extensions/vorlesen/index.ts"
     ]
+  },
+  "dependencies": {
+    "google-auth-library": "^11.4.1"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"

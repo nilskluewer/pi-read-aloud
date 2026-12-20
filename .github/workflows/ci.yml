@@ -21,6 +21,7 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - run: npm ci --omit=peer
       - run: npm install --global @earendil-works/pi-coding-agent@latest
       - run: npm test
       - run: npm run smoke

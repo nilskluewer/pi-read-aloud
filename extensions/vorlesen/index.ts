@@ -1,26 +1,16 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readApiKey, synthesize, synthesizeCloud } from "./speech.ts";
+import { loadSettings, saveSettings, type Settings } from "./settings.ts";
+import { providerLabel, showSettings } from "./pane.ts";
 
-const model = "gemini-3.8-flash-lite-tts";
-const voice = "Sulafat";
-const keyFile = join(process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent"), "vorlesen.key");
 const playerFile = fileURLToPath(new URL("./play.ps1", import.meta.url));
 const maxText = 3500;
-
-async function readKey() {
-	const envKey = process.env.GEMINI_API_KEY?.trim();
-	if (envKey) return envKey;
-	try {
-		return (await readFile(keyFile, "utf8")).trim();
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
-		throw new Error("Die Datei vorlesen.key lässt sich nicht lesen.");
-	}
-}
+const sample = "Hello, this is a preview of Pi Read Aloud. This is how the selected voice sounds.";
 
 function lastAssistant(ctx: ExtensionContext) {
 	return ctx.sessionManager.getBranch().findLast((entry) =>
@@ -46,47 +36,6 @@ export function speechText(markdown: string) {
 	return text.slice(0, end > 0 ? end : maxText).trimEnd() + " … Der Rest steht im Chat.";
 }
 
-interface Interaction {
-	steps?: Array<{ type: string; content?: Array<{ type: string; data?: string }> }>;
-}
-
-export async function synthesize(text: string, key: string, signal: AbortSignal) {
-	const response = await fetch("https://generativelanguage.googleapis.com/v1beta/interactions", {
-		method: "POST",
-		redirect: "error",
-		headers: { "content-type": "application/json", "x-goog-api-key": key },
-		signal: AbortSignal.any([signal, AbortSignal.timeout(180_000)]),
-		body: JSON.stringify({
-			model,
-			store: false,
-			input: [{
-				type: "user_input",
-				content: [{
-					type: "text",
-					text,
-					annotations: [{ type: "speech_metadata", style: "Warm, calm and natural. Read at a conversational pace." }],
-				}],
-			}],
-			response_format: { type: "audio" },
-			generation_config: { speech_config: [{ voice }] },
-		}),
-	}).catch(() => { throw new Error("Gemini ist nicht erreichbar oder hat zu lange gebraucht."); });
-	if (!response.ok) {
-		if (response.status === 429) throw new Error("Gemini-Kontingent oder Rate-Limit erreicht.");
-		if (response.status === 401 || response.status === 403) throw new Error("Gemini verweigert den Zugriff. API-Schlüssel und Projektfreigabe prüfen.");
-		throw new Error("Gemini-Sprachausgabe fehlgeschlagen (HTTP " + response.status + ").");
-	}
-	const data = await response.json().catch(() => null) as Interaction | null;
-	const audio = data?.steps?.findLast(step => step.type === "model_output"
-		&& step.content?.some(part => part.type === "audio" && part.data))
-		?.content?.findLast(part => part.type === "audio" && part.data)?.data;
-	const wav = Buffer.from(audio ?? "", "base64");
-	if (wav.length < 44 || wav.toString("ascii", 0, 4) !== "RIFF" || wav.toString("ascii", 8, 12) !== "WAVE") {
-		throw new Error("Gemini hat keine abspielbare WAV-Datei geliefert.");
-	}
-	return wav;
-}
-
 async function play(wav: Buffer, rate: number, signal: AbortSignal, warn: (message: string) => void) {
 	signal.throwIfAborted();
 	const dir = await mkdtemp(join(tmpdir(), "pi-vorlesen-"));
@@ -100,6 +49,7 @@ async function play(wav: Buffer, rate: number, signal: AbortSignal, warn: (messa
 		const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 		const env = { ...process.env };
 		delete env.GEMINI_API_KEY;
+		delete env.GOOGLE_APPLICATION_CREDENTIALS;
 		await new Promise<void>((resolve, reject) => {
 			const child = spawn(powershell, [
 				"-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-File", playerFile,
@@ -123,58 +73,122 @@ async function play(wav: Buffer, rate: number, signal: AbortSignal, warn: (messa
 
 export default function vorlesen(pi: ExtensionAPI) {
 	let enabled = false;
-	let speed = 1;
-	const speedLabel = () => String(speed).replace(".", ",") + "×";
+	let loaded = false;
+	let settings: Settings | undefined;
 	let previousAnswerId: string | undefined;
 	let active: { controller: AbortController; done: Promise<void> } | undefined;
 
+	function status(ctx: ExtensionContext) {
+		ctx.ui.setStatus("vorlesen", enabled && settings
+			? `Read Aloud: ${providerLabel(settings)} · ${settings.speed}×` : undefined);
+	}
+
+	function stop(ctx: ExtensionContext) {
+		enabled = false;
+		active?.controller.abort();
+		status(ctx);
+	}
+
+	function ensureWindows() {
+		if (process.platform !== "win32") throw new Error("Audio playback is available on Windows only.");
+	}
+
+	function queueSpeech(ctx: ExtensionContext, target: Settings, source: string, preview = false) {
+		ensureWindows();
+		const previous = active;
+		previous?.controller.abort();
+		const controller = new AbortController();
+		const signal = controller.signal;
+		const warn = (message: string) => ctx.ui.notify(message, "warning");
+		const done = (async () => {
+			await previous?.done;
+			signal.throwIfAborted();
+			let wav: Buffer;
+			if (target.provider === "api") {
+				const profile = target.api!;
+				const key = await readApiKey(profile.auth);
+				signal.throwIfAborted();
+				const text = preview ? source : speechText(source.replaceAll(key, "[key removed]"));
+				if (!text) return;
+				wav = await synthesize(text, key, profile, signal);
+			} else {
+				const text = preview ? source : speechText(source);
+				if (!text) return;
+				wav = await synthesizeCloud(text, target.cloud!, signal);
+			}
+			await play(wav, target.speed, signal, warn);
+		})().catch(error => {
+			if (!signal.aborted) warn(error instanceof Error ? error.message : "Read Aloud failed.");
+		}).finally(() => {
+			if (active?.controller === controller) active = undefined;
+		});
+		active = { controller, done };
+	}
+
 	const command = {
-		description: "Toggle spoken replies or set playback speed, e.g. /read-aloud 1.5",
+		description: "Open Read Aloud settings, or use /read-aloud toggle",
 		handler: async (args: string, ctx: ExtensionContext) => {
-			const command = args.trim();
-			if (command.toLowerCase() === "tempo") {
-				ctx.ui.notify("Vorlesetempo: " + speedLabel(), "info");
-				return;
-			}
-			if (command) {
-				const input = command.replace(/^tempo\s+/i, "").replace(/^[x×]\s*|\s*[x×]$/i, "");
-				const value = /^\d+(?:[.,]\d+)?$/.test(input) ? Number(input.replace(",", ".")) : NaN;
-				if (!Number.isFinite(value) || value < 0.75 || value > 2.5) {
-					ctx.ui.notify("Tempo von 0,75× bis 2,5×, z. B. /vorlesen 1.25 oder /vorlesen x2.", "warning");
-					return;
-				}
-				speed = value;
-				if (enabled) ctx.ui.setStatus("vorlesen", "Vorlesen: " + speedLabel());
-				ctx.ui.notify("Vorlesetempo ab der nächsten Antwort: " + speedLabel(), "info");
-				return;
-			}
-			if (enabled) {
-				enabled = false;
-				active?.controller.abort();
-				ctx.ui.setStatus("vorlesen", undefined);
-				ctx.ui.notify("Vorlesen aus.", "info");
-				return;
-			}
-			if (process.platform !== "win32") {
-				ctx.ui.notify("Vorlesen ist derzeit nur unter Windows verfügbar.", "warning");
-				return;
-			}
 			try {
-				if (!await readKey()) {
-					ctx.ui.notify("Gemini-Schlüssel fehlt: GEMINI_API_KEY setzen oder vorlesen.key im Pi-Agentenordner ablegen.", "warning");
+				if (!loaded) {
+					settings = await loadSettings();
+					loaded = true;
+				}
+				const toggle = async () => {
+					if (enabled) {
+						stop(ctx);
+						ctx.ui.notify("Read Aloud is off.", "info");
+						return;
+					}
+					ensureWindows();
+					if (!settings) throw new Error("Run /read-aloud to choose a provider first.");
+					if (settings.provider === "api") await readApiKey(settings.api!.auth);
+					enabled = true;
+					status(ctx);
+					ctx.ui.notify(`Read Aloud is on. Finished reply text will be sent to ${providerLabel(settings)}.`, "info");
+				};
+				const save = async (next: Settings) => {
+					const changedRoute = !settings || settings.provider !== next.provider
+						|| JSON.stringify(settings[settings.provider]) !== JSON.stringify(next[next.provider]);
+					await saveSettings(next);
+					settings = next;
+					if (changedRoute && enabled) {
+						stop(ctx);
+						ctx.ui.notify("Read Aloud is off after the provider or profile change. Turn it back on when ready.", "info");
+					} else {
+						if (changedRoute) active?.controller.abort();
+						status(ctx);
+					}
+				};
+
+				const argument = args.trim();
+				if (argument === "toggle") return await toggle();
+				if (argument === "tempo" && settings) {
+					ctx.ui.notify(`Playback speed: ${settings.speed}×`, "info");
 					return;
 				}
-			} catch {
-				ctx.ui.notify("Die Datei vorlesen.key lässt sich nicht lesen.", "warning");
-				return;
+				const speed = argument.replace(/^tempo\s+/i, "").replace(/^[x×]\s*|\s*[x×]$/i, "").replace(",", ".");
+				if (settings && /^\d+(?:\.\d+)?$/.test(speed)) {
+					const value = Number(speed);
+					await save({ ...settings, speed: value });
+					ctx.ui.notify(`Playback speed: ${value}×`, "info");
+					return;
+				}
+				if (argument) throw new Error("Use /read-aloud for settings or /read-aloud toggle.");
+				if (!ctx.hasUI) throw new Error("Read Aloud settings require the interactive Pi UI.");
+				await showSettings(ctx.ui, {
+					load: () => settings,
+					save,
+					enabled: () => enabled,
+					toggle,
+					preview: target => queueSpeech(ctx, target, sample, true),
+				});
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : "Read Aloud failed.", "warning");
 			}
-			enabled = true;
-			ctx.ui.setStatus("vorlesen", "Vorlesen: " + speedLabel());
-			ctx.ui.notify("Vorlesen an: Fertige Textantworten werden zum Vorlesen an Gemini gesendet.", "info");
 		},
 	};
 	pi.registerCommand("read-aloud", command);
-	pi.registerCommand("vorlesen", { ...command, description: "Vorlesen an/aus oder Tempo einstellen, z. B. /vorlesen 1.5" });
+	pi.registerCommand("vorlesen", { ...command, description: "Vorlese-Einstellungen öffnen, oder /vorlesen toggle" });
 
 	pi.on("agent_start", (_event, ctx) => {
 		active?.controller.abort();
@@ -182,40 +196,20 @@ export default function vorlesen(pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_settled", (event, ctx) => {
-		if (!enabled || event.aborted) return;
+		if (!enabled || !settings || event.aborted) return;
 		const entry = lastAssistant(ctx);
 		if (!entry || entry.type !== "message" || entry.id === previousAnswerId
 			|| entry.message.role !== "assistant" || entry.message.stopReason !== "stop") return;
 		previousAnswerId = entry.id;
 		const markdown = entry.message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n\n");
-		if (!markdown.trim()) return;
-
-		const previous = active;
-		previous?.controller.abort();
-		const controller = new AbortController();
-		const signal = controller.signal;
-		const warn = (message: string) => ctx.ui.notify(message, "warning");
-		const rate = speed;
-		const done = (async () => {
-			await previous?.done;
-			signal.throwIfAborted();
-			const key = await readKey();
-			if (!key) throw new Error("Gemini-Schlüssel fehlt.");
-			const text = speechText(markdown.replaceAll(key, "[Schlüssel entfernt]"));
-			if (!text) return;
-			const wav = await synthesize(text, key, signal);
-			await play(wav, rate, signal, warn);
-		})().catch(error => {
-			if (!signal.aborted) warn(error instanceof Error ? error.message : "Vorlesen fehlgeschlagen.");
-		}).finally(() => {
-			if (active?.controller === controller) active = undefined;
-		});
-		active = { controller, done };
+		if (markdown.trim()) queueSpeech(ctx, settings, markdown);
 	});
 
-	pi.on("session_shutdown", async () => {
-		enabled = false;
-		active?.controller.abort();
+	pi.on("session_shutdown", async (_event, ctx) => {
+		stop(ctx);
 		await active?.done;
+		settings = undefined;
+		loaded = false;
+		previousAnswerId = undefined;
 	});
 }

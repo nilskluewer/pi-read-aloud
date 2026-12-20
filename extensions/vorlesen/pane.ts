@@ -1,0 +1,163 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+	credentialPath, keyPath, locations, models, projectId, serviceAccountEmail, voices,
+	type CloudAuth, type CloudProfile, type Provider, type Settings,
+} from "./settings.ts";
+
+type UI = ExtensionContext["ui"];
+const apiName = "Gemini Developer API";
+const cloudName = "Google Cloud";
+const authNames = {
+	adc: "Application Default Credentials (ADC)",
+	impersonation: "Service account impersonation via ADC",
+	"service-account": "Service account JSON file",
+};
+
+export function providerLabel(settings: Settings) {
+	return settings.provider === "api" ? apiName : `${cloudName}: ${settings.cloud!.project} (${settings.cloud!.location})`;
+}
+
+async function select<T extends string>(ui: UI, title: string, choices: readonly T[], current?: T): Promise<T | undefined> {
+	const ordered = current === undefined ? [...choices] : [current, ...choices.filter(value => value !== current)];
+	return (await ui.select(title, ordered)) as T | undefined;
+}
+
+async function chooseApiAuth(ui: UI, current?: "env" | "file") {
+	ui.notify("Gemini Developer API: free quota depends on the model and project tier. An API key alone does not guarantee free usage.", "info");
+	const env = "GEMINI_API_KEY environment variable";
+	const file = "vorlesen.key file in the Pi agent directory";
+	const choice = await select(ui, "Developer API key source", [env, file], current === "file" ? file : env);
+	if (choice === env) return "env" as const;
+	if (choice === file) {
+		ui.notify(`Key file: ${keyPath}`, "info");
+		return "file" as const;
+	}
+}
+
+async function chooseCloudAuth(ui: UI, current?: CloudAuth): Promise<CloudAuth | undefined> {
+	const auth = await select(ui, "Google Cloud authentication", Object.values(authNames), current ? authNames[current.method] : undefined);
+	if (auth === authNames.adc) return { method: "adc" };
+	if (auth === authNames.impersonation) {
+		const email = await ui.input("Target service account email", current?.method === "impersonation" ? current.email : undefined);
+		if (email !== undefined) return { method: "impersonation", email: serviceAccountEmail(email.trim() || (current?.method === "impersonation" ? current.email : "")) };
+	}
+	if (auth === authNames["service-account"]) {
+		const path = await ui.input("Absolute path to the service account JSON file", current?.method === "service-account" ? current.path : undefined);
+		if (path !== undefined) return { method: "service-account", path: credentialPath(path.trim() || (current?.method === "service-account" ? current.path : "")) };
+	}
+}
+
+async function chooseCloudProject(ui: UI, current?: CloudProfile) {
+	ui.notify("Google Cloud: requests use the selected project's billing, quota, and applicable Cloud terms.", "info");
+	const input = await ui.input("Google Cloud project ID or project number", current?.project);
+	if (input === undefined) return;
+	const project = projectId(input.trim() || current?.project);
+	const location = await select(ui, "Google Cloud location (use a location approved for your project)", locations, current?.location);
+	if (location) return { project, location };
+}
+
+async function configure(ui: UI, settings?: Settings): Promise<Settings | undefined> {
+	const choice = await select(ui, "Choose where to send reply text for speech", [apiName, cloudName]);
+	if (!choice) return;
+	const provider: Provider = choice === apiName ? "api" : "cloud";
+	if (settings?.[provider]) return { ...settings, provider };
+	const draft: Settings = { ...(settings ?? { version: 1, speed: 1 }), provider };
+	if (provider === "cloud") {
+		const project = await chooseCloudProject(ui);
+		if (!project) return;
+		const auth = await chooseCloudAuth(ui);
+		if (!auth) return;
+		draft.cloud = { ...project, auth, model: models[0], voice: voices[0] };
+	} else {
+		const auth = await chooseApiAuth(ui);
+		if (!auth) return;
+		draft.api = { auth, model: models[0], voice: voices[0] };
+	}
+	return draft;
+}
+
+interface PaneActions {
+	load(): Settings | undefined;
+	save(settings: Settings): Promise<void>;
+	enabled(): boolean;
+	toggle(): Promise<void>;
+	preview(settings: Settings): void;
+}
+
+export async function showSettings(ui: UI, actions: PaneActions) {
+	if (!actions.load()) {
+		const initial = await configure(ui);
+		if (!initial) return;
+		await actions.save(initial);
+	}
+	for (;;) {
+		const settings = actions.load()!;
+		const profile = settings[settings.provider]!;
+		const provider = `Provider: ${providerLabel(settings)}`;
+		const auth = `Authentication: ${settings.provider === "cloud" ? authNames[settings.cloud!.auth.method]
+			: settings.api!.auth === "env" ? "GEMINI_API_KEY" : "vorlesen.key"}`;
+		const model = `Model: ${profile.model}`;
+		const voice = `Voice: ${profile.voice}`;
+		const speed = `Speed: ${settings.speed}×`;
+		const toggle = actions.enabled() ? "Turn read-aloud off" : "Turn read-aloud on for this session";
+		const project = "Change Google Cloud project or location";
+		const preview = "Play a fixed voice sample";
+		const choices = [toggle, provider, model, voice, speed, auth];
+		if (settings.provider === "cloud") choices.push(project);
+		choices.push(preview, "Close");
+		const choice = await ui.select("Pi Read Aloud settings", choices);
+		if (!choice || choice === "Close") return;
+		try {
+			if (choice === toggle) {
+				await actions.toggle();
+				return;
+			}
+			if (choice === preview) {
+				if (await ui.confirm("Play voice sample?", `Sends a fixed sample to ${providerLabel(settings)}. This uses quota and may incur charges.`)) {
+					actions.preview(settings);
+					return;
+				}
+				continue;
+			}
+			let next: Settings | undefined;
+			if (choice === provider) next = await configure(ui, settings);
+			if (choice === model || choice === voice) {
+				const edited = { model: profile.model, voice: profile.voice };
+				if (choice === model) {
+					const value = await select(ui, "Gemini TTS model", models, edited.model);
+					if (!value) continue;
+					edited.model = value;
+				} else {
+					const value = await select(ui, "Gemini voice", voices, edited.voice);
+					if (!value) continue;
+					edited.voice = value;
+				}
+				next = settings.provider === "cloud" ? { ...settings, cloud: { ...settings.cloud!, ...edited } }
+					: { ...settings, api: { ...settings.api!, ...edited } };
+			}
+			if (choice === speed) {
+				const input = await ui.input("Playback speed (0.75 to 2.5)", String(settings.speed));
+				if (input === undefined || !input.trim()) continue;
+				const value = Number(input.trim().replace(",", "."));
+				if (!Number.isFinite(value) || value < 0.75 || value > 2.5) throw new Error("Playback speed must be from 0.75 to 2.5.");
+				next = { ...settings, speed: value };
+			}
+			if (choice === auth) {
+				if (settings.provider === "cloud") {
+					const value = await chooseCloudAuth(ui, settings.cloud!.auth);
+					if (value) next = { ...settings, cloud: { ...settings.cloud!, auth: value } };
+				} else {
+					const value = await chooseApiAuth(ui, settings.api!.auth);
+					if (value) next = { ...settings, api: { ...settings.api!, auth: value } };
+				}
+			}
+			if (choice === project) {
+				const value = await chooseCloudProject(ui, settings.cloud);
+				if (value) next = { ...settings, cloud: { ...settings.cloud!, ...value } };
+			}
+			if (next) await actions.save(next);
+		} catch (error) {
+			ui.notify(error instanceof Error ? error.message : "Could not update Read Aloud settings.", "warning");
+		}
+	}
+}

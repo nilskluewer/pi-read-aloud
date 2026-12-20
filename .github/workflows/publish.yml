@@ -26,6 +26,7 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
+      - run: npm ci --omit=peer
       - run: npm install --global @earendil-works/pi-coding-agent@latest
       # prepublishOnly runs unit tests and packed-package smoke.
       - run: npm publish --access public --provenance
