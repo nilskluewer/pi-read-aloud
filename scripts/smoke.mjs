@@ -1,0 +1,40 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+
+const root = resolve(import.meta.dirname, "..");
+const tmp = mkdtempSync(join(tmpdir(), "pi-read-aloud-smoke-"));
+const run = (entry, args, cwd, input) => {
+  const result = spawnSync(process.execPath, [entry, ...args], { cwd, input, encoding: "utf8", timeout: 30000 });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
+};
+const npm = process.env.npm_execpath;
+assert(npm, "Use npm run smoke");
+try {
+  const [pack] = JSON.parse(run(npm, ["pack", "--json", "--pack-destination", tmp], root));
+  writeFileSync(join(tmp, "package.json"), '{"private":true}');
+  run(npm, ["install", "--omit=peer", "--no-audit", "--no-fund", join(tmp, pack.filename)], tmp);
+  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  const installed = join(tmp, "node_modules", ...pkg.name.split("/"));
+  assert(existsSync(join(installed, "extensions/vorlesen/play.ps1")));
+  const piManifest = join(run(npm, ["root", "-g"], tmp), "@earendil-works/pi-coding-agent/package.json");
+  const bin = JSON.parse(readFileSync(piManifest, "utf8")).bin;
+  const cli = resolve(dirname(piManifest), typeof bin === "string" ? bin : bin.pi);
+  const output = run(cli, ["--mode", "rpc", "--offline", "--no-session", "--no-extensions", "--no-skills",
+    "--no-prompt-templates", "--no-themes", "--no-context-files", "-e", join(installed, pkg.pi.extensions[0])],
+    tmp, '{"type":"get_commands"}\n');
+  const response = output.split(/\r?\n/).flatMap(line => {
+    try { return [JSON.parse(line)]; } catch { return []; }
+  }).find(event => event.type === "response" && event.command === "get_commands");
+  assert(response?.success, output);
+  for (const name of ["read-aloud", "vorlesen"]) {
+    assert(response.data.commands.some(command => command.source === "extension" && command.name === name), output);
+  }
+  console.log("Packed extension registers /read-aloud and /vorlesen in Pi.");
+} finally {
+  rmSync(tmp, { recursive: true, force: true });
+}
