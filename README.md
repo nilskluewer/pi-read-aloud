@@ -6,9 +6,13 @@ Read finished replies from the [Pi coding agent](https://pi.dev) aloud on Window
 
 Requires Windows with Windows PowerShell, Pi with the `agent_settled` event (tested on Pi 1.10.0), and a Gemini API key with access to `gemini-3.8-flash-lite-tts`.
 
+Install from GitHub:
+
 ```sh
-pi install npm:@nilskluewer/pi-read-aloud
+pi install git:github.com/nilskluewer/pi-read-aloud
 ```
+
+Once the first npm release is available, the registry install is `pi install npm:@nilskluewer/pi-read-aloud`. Use one source, not both.
 
 Set `GEMINI_API_KEY` in Pi's environment, or put the key alone in `vorlesen.key` in your Pi agent directory (default: `~/.pi/agent`). Keep the key outside the repository. If you already have the standalone extension in your Pi extensions directory, move it outside that directory before installing so only one copy loads.
 
