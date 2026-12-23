@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { speechText } from "../extensions/vorlesen/index.ts";
 import { showSettings } from "../extensions/vorlesen/pane.ts";
+import { ensureSupportedPlatform, macosPlayerArgs, playMacos, sanitizedEnv } from "../extensions/vorlesen/player.ts";
 import { loadSettings, parseSettings, saveSettings } from "../extensions/vorlesen/settings.ts";
 import { synthesize, synthesizeCloud } from "../extensions/vorlesen/speech.ts";
 
@@ -177,4 +180,91 @@ test("showSettings configures a provider, preserves the other on switch, and con
   assert.equal(previews, 1);
   assert(notices.some((note) => /selected project's billing/.test(note)));
   assert(notices.some((note) => /does not guarantee free usage/.test(note)));
+});
+
+test("ensureSupportedPlatform allows Windows and macOS and rejects other platforms", () => {
+  assert.doesNotThrow(() => ensureSupportedPlatform("win32"));
+  assert.doesNotThrow(() => ensureSupportedPlatform("darwin"));
+  assert.throws(() => ensureSupportedPlatform("linux"), /Windows and macOS/);
+});
+
+test("sanitizedEnv removes credential environment variables and macosPlayerArgs applies pitch-preserving speed", () => {
+  const env = sanitizedEnv({
+    PATH: "/usr/bin",
+    GEMINI_API_KEY: "secret",
+    GOOGLE_APPLICATION_CREDENTIALS: "/tmp/key.json",
+  });
+  assert.equal(env.PATH, "/usr/bin");
+  assert.equal(env.GEMINI_API_KEY, undefined);
+  assert.equal(env.GOOGLE_APPLICATION_CREDENTIALS, undefined);
+
+  assert.deepEqual(macosPlayerArgs("/tmp/a.wav", 1), ["/tmp/a.wav"]);
+  assert.deepEqual(macosPlayerArgs("/tmp/a.wav", 1.5), ["-r", "1.5", "-q", "1", "/tmp/a.wav"]);
+});
+
+function fakeChild(onSpawn) {
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.killedWith = [];
+  child.kill = (sig) => {
+    child.killedWith.push(sig);
+    queueMicrotask(() => child.emit("close", null));
+  };
+  queueMicrotask(() => onSpawn(child));
+  return child;
+}
+
+test("playMacos skips osascript when Spotify is not running and plays via afplay", async () => {
+  const calls = [];
+  const warnings = [];
+  const spawnFn = (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === "/usr/bin/pgrep") {
+      return fakeChild((child) => child.emit("close", 1));
+    }
+    return fakeChild((child) => child.emit("close", 0));
+  };
+
+  await playMacos("/tmp/answer.wav", 1.25, signal(), (msg) => warnings.push(msg), {}, spawnFn);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(calls, [
+    ["/usr/bin/pgrep", ["-x", "Spotify"]],
+    ["/usr/bin/afplay", ["-r", "1.25", "-q", "1", "/tmp/answer.wav"]],
+  ]);
+});
+
+test("playMacos pauses and resumes playing Spotify and terminates afplay on abort", async () => {
+  const calls = [];
+  const warnings = [];
+  const controller = new AbortController();
+  let afplayChild;
+  const spawnFn = (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === "/usr/bin/pgrep") {
+      return fakeChild((child) => child.emit("close", 0));
+    }
+    if (cmd === "/usr/bin/osascript" && args.some((a) => a.includes("pause"))) {
+      return fakeChild((child) => {
+        child.stdout.end("paused\n");
+        child.emit("close", 0);
+      });
+    }
+    if (cmd === "/usr/bin/afplay") {
+      return fakeChild((child) => {
+        afplayChild = child;
+        controller.abort();
+      });
+    }
+    return fakeChild((child) => child.emit("close", 0));
+  };
+
+  await playMacos("/tmp/answer.wav", 1, controller.signal, (msg) => warnings.push(msg), {}, spawnFn);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(afplayChild.killedWith, ["SIGTERM"]);
+  assert.equal(calls.length, 4);
+  assert.equal(calls[0][0], "/usr/bin/pgrep");
+  assert.equal(calls[1][0], "/usr/bin/osascript");
+  assert.equal(calls[2][0], "/usr/bin/afplay");
+  assert.equal(calls[3][0], "/usr/bin/osascript");
+  assert(calls[3][1].some((a) => a.includes("play")));
 });

@@ -1,14 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { readApiKey, synthesize, synthesizeCloud } from "./speech.ts";
 import { loadSettings, saveSettings, type Settings } from "./settings.ts";
 import { providerLabel, showSettings } from "./pane.ts";
+import { ensureSupportedPlatform, play } from "./player.ts";
 
-const playerFile = fileURLToPath(new URL("./play.ps1", import.meta.url));
 const maxText = 3500;
 const sample = "Hello, this is a preview of Pi Read Aloud. This is how the selected voice sounds.";
 
@@ -36,41 +31,6 @@ export function speechText(markdown: string) {
 	return text.slice(0, end > 0 ? end : maxText).trimEnd() + " … Der Rest steht im Chat.";
 }
 
-async function play(wav: Buffer, rate: number, signal: AbortSignal, warn: (message: string) => void) {
-	signal.throwIfAborted();
-	const dir = await mkdtemp(join(tmpdir(), "pi-vorlesen-"));
-	const wavePath = join(dir, "answer.wav");
-	const stopPath = join(dir, "stop");
-	const stop = () => { void writeFile(stopPath, "").catch(() => {}); };
-	try {
-		await writeFile(wavePath, wav);
-		signal.throwIfAborted();
-		signal.addEventListener("abort", stop, { once: true });
-		const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-		const env = { ...process.env };
-		delete env.GEMINI_API_KEY;
-		delete env.GOOGLE_APPLICATION_CREDENTIALS;
-		await new Promise<void>((resolve, reject) => {
-			const child = spawn(powershell, [
-				"-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-File", playerFile,
-				"-WavePath", wavePath, "-StopPath", stopPath, "-OwnerId", String(process.pid), "-Rate", String(rate),
-			], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"], env });
-			let result = "";
-			child.stdout.setEncoding("utf8").on("data", chunk => { result += chunk; });
-			child.once("error", () => reject(new Error("Windows-Wiedergabe konnte nicht gestartet werden.")));
-			child.once("close", code => {
-				if (result.includes("spotify-pause-failed")) warn("Spotify ließ sich nicht pausieren.");
-				if (result.includes("spotify-resume-failed")) warn("Spotify bitte von Hand fortsetzen.");
-				if (code === 0) resolve();
-				else reject(new Error("Windows konnte das Audio nicht abspielen."));
-			});
-		});
-	} finally {
-		signal.removeEventListener("abort", stop);
-		await rm(dir, { recursive: true, force: true }).catch(() => {});
-	}
-}
-
 export default function vorlesen(pi: ExtensionAPI) {
 	let enabled = false;
 	let loaded = false;
@@ -89,12 +49,8 @@ export default function vorlesen(pi: ExtensionAPI) {
 		status(ctx);
 	}
 
-	function ensureWindows() {
-		if (process.platform !== "win32") throw new Error("Audio playback is available on Windows only.");
-	}
-
 	function queueSpeech(ctx: ExtensionContext, target: Settings, source: string, preview = false) {
-		ensureWindows();
+		ensureSupportedPlatform();
 		const previous = active;
 		previous?.controller.abort();
 		const controller = new AbortController();
@@ -139,7 +95,7 @@ export default function vorlesen(pi: ExtensionAPI) {
 						ctx.ui.notify("Read Aloud is off.", "info");
 						return;
 					}
-					ensureWindows();
+					ensureSupportedPlatform();
 					if (!settings) throw new Error("Run /read-aloud to choose a provider first.");
 					if (settings.provider === "api") await readApiKey(settings.api!.auth);
 					enabled = true;

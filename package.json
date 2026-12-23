@@ -1,7 +1,7 @@
 {
   "name": "@nilskluewer/pi-read-aloud",
-  "version": "0.1.0",
-  "description": "Gemini text-to-speech (TTS) for Pi on Windows. Read finished replies aloud through the Gemini Developer API or Google Cloud (Vertex AI).",
+  "version": "0.2.0",
+  "description": "Gemini text-to-speech (TTS) for Pi on Windows and macOS. Read finished replies aloud through the Gemini Developer API or Google Cloud (Vertex AI).",
   "type": "module",
   "license": "MIT",
   "author": {
@@ -24,7 +24,8 @@
     "gemini",
     "google-cloud",
     "vertex-ai",
-    "windows"
+    "windows",
+    "macos"
   ],
   "repository": {
     "type": "git",
