@@ -1,5 +1,8 @@
 # Pi Read Aloud
 
+[![npm version](https://img.shields.io/npm/v/@nilskluewer/pi-read-aloud?style=for-the-badge)](https://www.npmjs.com/package/@nilskluewer/pi-read-aloud)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
+
 Read finished replies from the [Pi coding agent](https://pi.dev) aloud on Windows and macOS using Gemini text-to-speech (TTS). Supports both the Gemini Developer API and Google Cloud (Vertex AI / Gemini platform) in one package, and keeps the original German command `/vorlesen` alongside `/read-aloud`.
 
 ## Install
