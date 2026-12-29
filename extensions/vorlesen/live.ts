@@ -1,13 +1,13 @@
 import WebSocket from "ws";
-import type { CloudProfile } from "./settings.ts";
-import { accessToken, cloudHosts } from "./speech.ts";
+import { liveModel, type LiveProfile } from "./settings.ts";
+import { accessToken, cloudHosts, readApiKey } from "./speech.ts";
 
-export const liveModel = "gemini-3.8-live";
+const developerEndpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 export const maxReply = 12_000;
 export const maxContext = 24_000;
 const maxHistoryTurn = 4_000;
 
-// USD per 1M tokens for Gemini 3.8 Live: https://cloud.google.com/vertex-ai/generative-ai/pricing
+// Uncached USD per 1M tokens for Live 1, 4 Live and 3.8 Live (before free-tier allowances).
 const prices = { textIn: 0.75, audioIn: 3, textOut: 4.5, audioOut: 12 };
 
 const instructions = `You are a voice partner who discusses with a developer what their coding agent just did.
@@ -253,13 +253,14 @@ export function wrapMaterial(material: DiscussionMaterial) {
 	return `<conversation_history>\n${redactSecrets(material.history.trim())}\n</conversation_history>\n\n${latestBlock}`;
 }
 
-export function liveSetup({ project, location, voice }: CloudProfile, material: DiscussionMaterial) {
+export function liveSetup(profile: LiveProfile, material: DiscussionMaterial) {
+	const prefix = "project" in profile ? `projects/${profile.project}/locations/${profile.location}/publishers/google/` : "";
 	return {
 		setup: {
-			model: `projects/${project}/locations/${location}/publishers/google/models/${liveModel}`,
+			model: `${prefix}models/${liveModel(profile)}`,
 			generationConfig: {
 				responseModalities: ["AUDIO"],
-				speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } },
+				speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: profile.voice } } },
 			},
 			// The session context lives here because the sliding window never drops system instructions.
 			systemInstruction: { parts: [{ text: `${instructions}\n\n${wrapMaterial(material)}` }] },
@@ -299,26 +300,42 @@ interface ServerMessage {
 	usageMetadata?: LiveUsage;
 }
 
-export async function connectLive(profile: CloudProfile, material: DiscussionMaterial, handlers: LiveHandlers, getToken = accessToken,
-	endpoint = `wss://${cloudHosts[profile.location]}/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent`): Promise<LiveConnection> {
-	const token = await getToken(profile.auth);
-	const socket = new WebSocket(endpoint, {
-		headers: { Authorization: `Bearer ${token}`, "X-Goog-User-Project": profile.project },
-		handshakeTimeout: 15_000,
-	});
+export function liveEndpoint(profile: LiveProfile) {
+	return "project" in profile
+		? `wss://${cloudHosts[profile.location]}/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent`
+		: developerEndpoint;
+}
+
+export async function connectLive(profile: LiveProfile, material: DiscussionMaterial, handlers: LiveHandlers,
+	{ getToken = accessToken, getKey = readApiKey, endpoint = liveEndpoint(profile) } = {}): Promise<LiveConnection> {
+	const cloud = "project" in profile;
+	const credential = cloud ? await getToken(profile.auth) : await getKey(profile.auth);
+	// Authenticate only the upstream socket. Never put the key in a URL or the local page.
+	const headers: Record<string, string> = cloud
+		? { Authorization: `Bearer ${credential}`, "X-Goog-User-Project": profile.project }
+		: { "x-goog-api-key": credential };
+	const scrub = (text: string) => text.replaceAll(credential, "[key removed]");
+	const socket = new WebSocket(endpoint, { headers, handshakeTimeout: 15_000 });
 	let ready = false;
 	let closed = false;
 	const post = (message: object) => {
 		if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
 	};
-	const sendText = (text: string) => post({ clientContent: { turns: [{ role: "user", parts: [{ text }] }], turnComplete: true } });
+	const sendText = (text: string) => post(cloud
+		? { clientContent: { turns: [{ role: "user", parts: [{ text: scrub(text) }] }], turnComplete: true } }
+		: { realtimeInput: { text: scrub(text) } });
 	const end = (error?: string) => {
 		if (closed) return;
 		closed = true;
-		handlers.closed(error);
+		handlers.closed(error && scrub(error));
 	};
 
-	socket.on("open", () => post(liveSetup(profile, material)));
+	socket.on("open", () => {
+		const message = liveSetup(profile, material);
+		const prompt = message.setup.systemInstruction.parts[0];
+		prompt.text = scrub(prompt.text);
+		post(message);
+	});
 	socket.on("message", data => {
 		if (closed) return;
 		const message = JSON.parse(data.toString()) as ServerMessage;

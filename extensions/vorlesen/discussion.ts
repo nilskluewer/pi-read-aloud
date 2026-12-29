@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
 import { connectLive, wrapReply, type DiscussionMaterial, type LiveConnection } from "./live.ts";
-import type { CloudProfile } from "./settings.ts";
+import { liveModel, type LiveProfile } from "./settings.ts";
 
 const maxDurationMs = 10 * 60_000;
 
@@ -23,7 +23,7 @@ export function formatTranscript(turns: ReadonlyArray<TranscriptTurn>): string {
 }
 
 export interface DiscussionOptions {
-	profile: CloudProfile;
+	profile: LiveProfile;
 	reply: DiscussionMaterial;
 	send(transcript: string): void;
 	ended(summary: { seconds: number; usd: number; sent: boolean; error?: string }): void;
@@ -48,7 +48,9 @@ export function openUrl(url: string) {
 
 /** Serves the microphone page on loopback, bridges audio to Gemini Live, and sends the verbatim transcript when done. */
 export async function startDiscussion({ profile, reply, send, ended, connect = connectLive }: DiscussionOptions): Promise<Discussion> {
-	const page = await readFile(new URL("./discussion.html", import.meta.url));
+	const provider = "project" in profile ? "Google Cloud" : "Gemini Developer API";
+	const page = (await readFile(new URL("./discussion.html", import.meta.url), "utf8"))
+		.replace("{{provider}}", `${provider} (${liveModel(profile)})`);
 	const key = randomBytes(24).toString("base64url");
 	let origin = "";
 	let browser: WebSocket | undefined;
@@ -89,7 +91,7 @@ export async function startDiscussion({ profile, reply, send, ended, connect = c
 	});
 	const sockets = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
 
-	const finish = (error?: string, deliver = true) => {
+	const finish = (error?: string, deliver = false) => {
 		if (finished) return;
 		finished = true;
 		clearTimeout(limit);
@@ -118,14 +120,14 @@ export async function startDiscussion({ profile, reply, send, ended, connect = c
 		sockets.handleUpgrade(request, socket, head, client => {
 			browser = client;
 			startedAt = Date.now();
-			limit = setTimeout(() => finish("The 10-minute limit was reached.", true), maxDurationMs);
+			limit = setTimeout(() => finish("The 10-minute limit was reached. Nothing sent to Pi."), maxDurationMs);
 			client.on("message", (data, isBinary) => {
 				if (isBinary) live?.sendAudio(data as Buffer);
 				else if (data.toString() === "end") finish(undefined, true);
-				else if (data.toString() === "cancel") finish(undefined, false);
+				else if (data.toString() === "cancel") finish();
 			});
 			client.on("error", () => {});
-			client.on("close", () => finish(undefined, true));
+			client.on("close", () => finish());
 			connect(profile, latestReply, {
 				ready: () => emit({ type: "ready" }),
 				audio: pcm => { if (client.readyState === WebSocket.OPEN) client.send(pcm); },
@@ -139,11 +141,11 @@ export async function startDiscussion({ profile, reply, send, ended, connect = c
 					usd += value;
 					emit({ type: "cost", usd });
 				},
-				closed: error => finish(error, true),
+				closed: error => finish(error),
 			}).then(connection => {
 				if (finished) connection.close();
 				else live = connection;
-			}, error => finish(error instanceof Error ? error.message : "Gemini Live is unavailable.", false));
+			}, error => finish(error instanceof Error ? error.message : "Gemini Live is unavailable."));
 		});
 	});
 
@@ -160,6 +162,6 @@ export async function startDiscussion({ profile, reply, send, ended, connect = c
 			live?.sendText(`The coding agent finished. Its new reply:\n${wrapReply(markdown)}`);
 			emit({ type: "agent" });
 		},
-		close: () => finish(undefined, false),
+		close: () => finish(),
 	};
 }

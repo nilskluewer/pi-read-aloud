@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
-const tmp = mkdtempSync(join(tmpdir(), "pi-read-aloud-smoke-"));
+const tmp = mkdtempSync(join(tmpdir(), "pi-discuss-smoke-"));
 const run = (entry, args, cwd, input) => {
   const result = spawnSync(process.execPath, [entry, ...args], { cwd, input, encoding: "utf8", timeout: 30000 });
   if (result.error) throw result.error;

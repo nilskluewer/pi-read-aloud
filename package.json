@@ -1,7 +1,7 @@
 {
-  "name": "@nilskluewer/pi-read-aloud",
-  "version": "0.2.1",
-  "description": "Gemini text-to-speech (TTS) for Pi on Windows and macOS. Read finished replies aloud through the Gemini Developer API or Google Cloud (Vertex AI).",
+  "name": "@nilskluewer/pi-discuss",
+  "version": "0.3.0",
+  "description": "Discuss Pi replies by voice with Gemini Live and send the transcript back to Pi. Includes streaming read-aloud (TTS) via the Gemini Developer API or Google Cloud (Vertex AI).",
   "type": "module",
   "license": "MIT",
   "author": {
@@ -16,6 +16,11 @@
     "pi",
     "pi-coding-agent",
     "pi-extension",
+    "discuss",
+    "besprechen",
+    "gemini-live",
+    "voice-chat",
+    "transcription",
     "read-aloud",
     "vorlesen",
     "text-to-speech",

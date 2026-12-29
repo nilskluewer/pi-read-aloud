@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<title>Pi discussion</title>
+<title>Pi Discuss</title>
 <style>
 	:root { color-scheme: light dark; --bg: light-dark(#fafaf9, #161615); --fg: light-dark(#1c1b1a, #ecebe8); --muted: light-dark(#6b6964, #9b9890); --line: light-dark(#e2e0db, #32312e); --accent: light-dark(#0b6e5d, #4fc3a8); --card: light-dark(#fff, #1f1e1c); }
 	* { box-sizing: border-box; }
@@ -37,7 +37,7 @@
 <footer>
 	<button id="button">Start</button>
 	<button id="cancel" class="secondary" hidden>Discard</button>
-	<span id="status">Uses your microphone. Audio goes to Google Cloud. Full transcript is sent to Pi when you end.</span>
+	<span id="status">Uses your microphone. Audio and recent Pi context go to {{provider}}. Full transcript is sent to Pi when you end.</span>
 	<div id="level" aria-hidden="true"><i></i></div>
 </footer>
 <script>

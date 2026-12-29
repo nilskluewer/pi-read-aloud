@@ -10,7 +10,7 @@ import { readApiKey, synthesize, synthesizeCloud } from "./speech.ts";
 
 export { speechText };
 
-const sample = "Hello, this is a preview of Pi Read Aloud. This is how the selected voice sounds.";
+const sample = "Hello, this is a preview of Pi Discuss. This is how the selected voice sounds.";
 const maxConcurrentTts = 2;
 
 export interface VorlesenDeps {
@@ -251,7 +251,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 	}
 
 	const command = {
-		description: "Open Read Aloud settings, or use /read-aloud toggle",
+		description: "Open Pi Discuss settings, or use /read-aloud toggle",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			try {
 				if (!loaded) {
@@ -289,6 +289,9 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 				const save = async (next: Settings) => {
 					const changedRoute = !settings || settings.provider !== next.provider
 						|| JSON.stringify(settings[settings.provider]) !== JSON.stringify(next[next.provider]);
+					if (changedRoute && (discussion || overlayActive)) {
+						throw new Error("End or discard the current discussion before changing the voice profile.");
+					}
 					await deps.saveSettings(next);
 					settings = next;
 					if (changedRoute && enabled) {
@@ -317,7 +320,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 					return;
 				}
 				if (argument) throw new Error("Use /read-aloud for settings or /read-aloud toggle.");
-				if (!ctx.hasUI) throw new Error("Read Aloud settings require the interactive Pi UI.");
+				if (!ctx.hasUI) throw new Error("Pi Discuss settings require the interactive Pi UI.");
 				await showSettings(ctx.ui, {
 					load: () => settings,
 					save,
@@ -335,26 +338,29 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 
 	let overlayActive = false;
 	const discuss = {
-		description: "Discuss the last reply by voice and send the transcript to Pi",
+		description: "Discuss the last reply by voice with Gemini Live, or use /discuss settings",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			try {
 				if (!loaded) {
 					settings = await deps.loadSettings();
 					loaded = true;
 				}
-				if (settings?.provider !== "cloud") throw new Error("Voice discussions need the Google Cloud provider. Choose it in /read-aloud.");
+				const mode = args.trim().toLowerCase();
+				if (mode && mode !== "browser" && mode !== "settings") throw new Error("Use /discuss, /discuss browser or /discuss settings.");
+				if (mode === "settings" || !settings) return await command.handler("", ctx);
+				const profile = settings[settings.provider]!;
 				const material = buildDiscussionContext(ctx.sessionManager.getBranch());
 				if (!material) throw new Error("There is no reply to discuss yet.");
 				discussion?.close();
 				cancelStream();
 				active?.abort();
 
-				const forceBrowser = args.trim().toLowerCase() === "browser";
+				const forceBrowser = mode === "browser";
 				if (!forceBrowser && ctx.hasUI && typeof ctx.ui.custom === "function" && deps.supportsNativeOverlay()) {
 					if (overlayActive) return;
 					overlayActive = true;
 					try {
-						const result = await deps.runOverlayDiscussion(ctx, { profile: settings.cloud!, reply: material });
+						const result = await deps.runOverlayDiscussion(ctx, { profile, reply: material });
 						const sent = Boolean(result.transcript);
 						if (result.transcript) {
 							pi.sendUserMessage(`[Voice discussion]\n${result.transcript}`, isIdle(ctx) ? undefined : { deliverAs: "followUp" });
@@ -370,7 +376,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 				}
 
 				const current = await deps.startDiscussion({
-					profile: settings.cloud!,
+					profile,
 					reply: material,
 					send: transcript => pi.sendUserMessage(`[Voice discussion]\n${transcript}`, isIdle(ctx) ? undefined : { deliverAs: "followUp" }),
 					ended: ({ seconds, usd, sent, error }) => {

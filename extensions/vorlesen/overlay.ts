@@ -2,13 +2,13 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { pcmRmsLevel, startMacAudio, type NativeAudio } from "./audio-macos.ts";
 import { formatTranscript, type TranscriptTurn } from "./discussion.ts";
 import { connectLive, type DiscussionMaterial, type LiveConnection } from "./live.ts";
-import type { CloudProfile } from "./settings.ts";
+import { liveModel, type LiveProfile } from "./settings.ts";
 
 const maxDurationMs = 10 * 60_000;
 const speakingHoldMs = 450;
 
 export interface OverlayDiscussionOptions {
-	profile: CloudProfile;
+	profile: LiveProfile;
 	reply: DiscussionMaterial;
 	connect?: typeof connectLive;
 	startAudio?: typeof startMacAudio;
@@ -197,8 +197,7 @@ export async function runOverlayDiscussion(
 						error: message => fail(message),
 						closed: error => {
 							if (closed) return;
-							if (error) fail(error);
-							else finish(true);
+							fail(error || "Audio helper stopped.");
 						},
 					}, { headphones });
 					if (closed) {
@@ -215,7 +214,7 @@ export async function runOverlayDiscussion(
 							if (closed) return;
 							phase = "live";
 							startedAt = Date.now();
-							limit = setTimeout(() => finish(true, "The 10-minute limit was reached."), maxDurationMs);
+							limit = setTimeout(() => fail("The 10-minute limit was reached."), maxDurationMs);
 							redraw();
 						},
 						audio: pcm => {
@@ -246,8 +245,7 @@ export async function runOverlayDiscussion(
 						},
 						closed: error => {
 							if (closed) return;
-							if (error) fail(error);
-							else finish(true);
+							fail(error || "Gemini Live disconnected.");
 						},
 					});
 					if (closed) {
@@ -269,7 +267,7 @@ export async function runOverlayDiscussion(
 					const elapsed = startedAt ? formatDuration(Math.floor((Date.now() - startedAt) / 1000)) : "0:00";
 					const metaPlain = ` ${elapsed} · ~$${usd.toFixed(3)} `;
 					const metaLen = Array.from(metaPlain).length;
-					const titleFit = fitPlain(" Voice Discussion ", Math.max(1, boxWidth - 3 - metaLen));
+					const titleFit = fitPlain(` Pi Discuss · ${"project" in profile ? "Cloud" : "Developer API"} · ${liveModel(profile)} `, Math.max(1, boxWidth - 3 - metaLen));
 					const ruleLen = Math.max(0, boxWidth - 3 - Array.from(titleFit).length - metaLen);
 					const topLine = border("╭─")
 						+ theme.fg("accent", titleFit)
@@ -426,7 +424,6 @@ export async function runOverlayDiscussion(
 				anchor: "center",
 				width: "78%",
 				minWidth: 48,
-				maxWidth: 88,
 				maxHeight: "75%",
 			},
 			blocked: { kind: "question", message: "Voice discussion" },

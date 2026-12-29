@@ -7,15 +7,16 @@ import { WebSocket, WebSocketServer } from "ws";
 import { encodeFrame, FrameDecoder, InFrame, OutFrame, parseReadyPayload, pcmRmsLevel } from "../extensions/vorlesen/audio-macos.ts";
 import { formatTranscript, startDiscussion } from "../extensions/vorlesen/discussion.ts";
 import vorlesen from "../extensions/vorlesen/index.ts";
-import { buildDiscussionContext, connectLive, liveSetup, middleTruncate, redactSecrets, usageCost, wrapMaterial } from "../extensions/vorlesen/live.ts";
+import { buildDiscussionContext, connectLive, liveEndpoint, liveSetup, middleTruncate, redactSecrets, usageCost, wrapMaterial } from "../extensions/vorlesen/live.ts";
 import { runOverlayDiscussion, waveMeter, wrapPlain } from "../extensions/vorlesen/overlay.ts";
 
 const profile = { model: "gemini-3.8-flash-lite-tts", voice: "Kore", project: "example-project", location: "eu", auth: { method: "adc" } };
+const apiProfile = { model: "gemini-3.8-flash-lite-tts", voice: "Kore", auth: "env" };
 const spoken = { serverContent: { modelTurn: { parts: [{ inlineData: { data: Buffer.from("pcm").toString("base64") } }] } } };
 const heard = (text) => ({ serverContent: { inputTranscription: { text } } });
 const said = (text) => ({ serverContent: { outputTranscription: { text } } });
 
-async function liveHarness(t) {
+async function liveHarness(t, selected = profile) {
   const server = new WebSocketServer({ port: 0, host: "127.0.0.1" });
   await once(server, "listening");
   t.after(() => { for (const client of server.clients) client.terminate(); server.close(); });
@@ -24,7 +25,11 @@ async function liveHarness(t) {
   const connected = once(server, "connection");
   const handlers = Object.fromEntries(["ready", "audio", "turnComplete", "interrupted", "transcript", "cost", "closed"]
     .map((name) => [name, (...args) => events.push([name, ...args])]));
-  const live = await connectLive(profile, "The reply", handlers, async () => "fake-token", `ws://127.0.0.1:${server.address().port}`);
+  const live = await connectLive(selected, "The reply with fake-key", handlers, {
+    getToken: async () => { assert.equal(selected, profile); return "fake-token"; },
+    getKey: async (auth) => { assert.equal(auth, selected.auth); return "fake-key"; },
+    endpoint: `ws://127.0.0.1:${server.address().port}`,
+  });
   const [socket, request] = await connected;
   socket.on("message", (data) => received.push(JSON.parse(data)));
   const push = (message) => socket.send(JSON.stringify(message));
@@ -38,6 +43,40 @@ test("live setup uses the EU profile, keeps the reply in the system instruction,
   assert.match(setup.systemInstruction.parts[0].text, /START_[\s\S]*\[… \d+ chars omitted …\][\s\S]*_END\n<\/agent_reply>$/);
   assert.equal(setup.contextWindowCompression.triggerTokens, "16000");
   assert.equal("tools" in setup, false);
+});
+
+test("Developer Live uses an API key only on the upstream handshake and sends realtime text and PCM", async (t) => {
+  assert.equal(liveEndpoint(apiProfile), "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent");
+  assert.match(liveEndpoint(profile), /^wss:\/\/aiplatform\.eu\.rep\.googleapis\.com\//);
+  assert.equal(liveSetup(apiProfile, "Hi").setup.model, "models/gemini-live-1");
+  const h = await liveHarness(t, { ...apiProfile, auth: "file", liveModel: "gemini-4-live" });
+  assert.equal(h.request.headers["x-goog-api-key"], "fake-key");
+  assert.equal(h.request.headers.authorization, undefined);
+  assert.equal(h.request.headers["x-goog-user-project"], undefined);
+  assert.equal(h.request.url, "/");
+  await t.waitFor(() => assert.equal(h.received.length, 1));
+  assert.equal(h.received[0].setup.model, "models/gemini-4-live");
+  assert.deepEqual(h.received[0].setup.inputAudioTranscription, {});
+  assert.deepEqual(h.received[0].setup.outputAudioTranscription, {});
+  h.push({ setupComplete: {} });
+  await t.waitFor(() => assert.equal(h.received.length, 2));
+  assert.equal(h.received[1].realtimeInput.text, "Start the discussion.");
+  h.live.sendText("New reply with fake-key");
+  h.live.sendAudio(Buffer.from("pcm"));
+  await t.waitFor(() => assert.equal(h.received.length, 4));
+  assert.match(h.received[2].realtimeInput.text, /New reply/);
+  assert.equal(h.received[3].realtimeInput.audio.mimeType, "audio/pcm;rate=16000");
+  assert(!JSON.stringify(h.received).includes("fake-key"));
+  h.socket.close(1008, "invalid fake-key");
+  await t.waitFor(() => assert(h.events.some(([name]) => name === "closed")));
+  assert(!JSON.stringify(h.events).includes("fake-key"));
+});
+
+test("missing Developer API credentials never fall back to Cloud", async () => {
+  await assert.rejects(connectLive(apiProfile, "Hi", {}, {
+    getKey: async () => { throw new Error("Missing API key"); },
+    getToken: async () => assert.fail("unexpected Cloud authentication"),
+  }), /Missing API key/);
 });
 
 test("redactSecrets and middleTruncate scrub credentials and keep head plus tail", () => {
@@ -225,6 +264,7 @@ test("the discussion page requires its key and origin, bridges one browser and s
   assert.equal((await fetch(url.origin)).status, 404);
   const page = await fetch(url);
   assert.equal(page.status, 200);
+  assert.match(await page.text(), /Google Cloud \(gemini-3\.8-live\)/);
   assert.match(page.headers.get("content-security-policy"), /default-src 'none'/);
 
   const wsUrl = discussion.url.replace("http", "ws");
@@ -279,8 +319,16 @@ test("the discussion page requires its key and origin, bridges one browser and s
   await assert.rejects(fetch(url));
 });
 
-test("discarding or ending without user speech does not send a transcript", async () => {
-  for (const mode of ["cancel", "silent", "programmatic"]) {
+test("browser discloses the selected Developer API model before microphone access", async (t) => {
+  const discussion = await startDiscussion({ profile: apiProfile, reply: "Hi", send() {}, ended() {} });
+  t.after(() => discussion.close());
+  const html = await (await fetch(discussion.url)).text();
+  assert.match(html, /Gemini Developer API \(gemini-live-1\)/);
+  assert.doesNotMatch(html, /Google Cloud/);
+});
+
+test("only explicit end with user speech sends a browser transcript", async () => {
+  for (const mode of ["cancel", "silent", "programmatic", "disconnect", "upstream"]) {
     const { state, connect } = fakeLive();
     const sent = [];
     const summaries = [];
@@ -291,7 +339,9 @@ test("discarding or ending without user speech does not send a transcript", asyn
     state.handlers.transcript("model", "What do you think?");
     if (mode !== "silent") state.handlers.transcript("user", "Actually never mind.");
     if (mode === "cancel") browser.send("cancel");
-    else if (mode === "silent") browser.close();
+    else if (mode === "silent") browser.send("end");
+    else if (mode === "disconnect") browser.close();
+    else if (mode === "upstream") state.handlers.closed("connection lost");
     else discussion.close();
     await once(browser, "close");
     await sleep(30);
@@ -447,9 +497,10 @@ test("/discuss uses the native Pi overlay on macOS and registers ctrl+shift+v sh
     sendUserMessage: (...args) => messages.push(args),
   }, {
     ensureSupportedPlatform() {},
-    loadSettings: async () => cloudSettings,
+    loadSettings: async () => ({ ...cloudSettings, provider: "api", api: apiProfile }),
     supportsNativeOverlay: () => true,
-    runOverlayDiscussion: async () => {
+    runOverlayDiscussion: async (_ctx, options) => {
+      assert.equal(options.profile, apiProfile);
       overlayCalls += 1;
       return { transcript: "assistant: Good?\nuser: Yes.", seconds: 12, usd: 0.01 };
     },
@@ -519,6 +570,16 @@ test("/discuss sends the verbatim transcript to the session and receives new rep
   assert.equal(h.state.closed, 1);
 });
 
+test("a profile switch cannot silently reroute a running discussion", async () => {
+  const h = extension({ settings: { ...cloudSettings, api: apiProfile } });
+  await h.run("discuss");
+  const choices = ["Provider: Google Cloud: example-project (eu)", "Gemini Developer API", "Close"];
+  h.ctx.ui.select = async () => choices.shift();
+  await h.run("discuss", "settings");
+  assert.match(h.state.notices.at(-1), /End or discard/);
+  assert.equal(h.state.options.profile, profile);
+});
+
 test("/discuss queues messages while Pi works", async () => {
   const h = extension({ settings: cloudSettings, idle: false });
   await h.run("discuss");
@@ -526,10 +587,25 @@ test("/discuss queues messages while Pi works", async () => {
   assert.deepEqual(h.state.messages[0][1], { deliverAs: "followUp" });
 });
 
-test("/discuss needs the Cloud provider and a reply", async () => {
-  const api = extension({ settings: { version: 1, provider: "api", speed: 1, api: { ...profile, auth: "env" } } });
+test("/discuss uses the active Developer API profile even when Cloud is configured", async () => {
+  const api = extension({ settings: { ...cloudSettings, provider: "api", api: apiProfile } });
   await api.run("discuss");
-  assert.match(api.state.notices[0], /Google Cloud provider/);
+  assert.equal(api.state.options.profile, apiProfile);
+  assert.equal(api.state.opened.length, 1);
+});
+
+test("/discuss settings and first run do not start a Live session", async () => {
+  for (const settings of [undefined, cloudSettings]) {
+    const h = extension({ settings });
+    const prompts = [];
+    h.ctx.ui.select = async title => { prompts.push(title); };
+    await h.run("discuss", settings ? "settings" : "");
+    assert.equal(prompts.length, 1);
+    assert.equal(h.state.options, undefined);
+  }
+});
+
+test("/discuss needs a reply", async () => {
   const empty = extension({ settings: cloudSettings, branch: [] });
   await empty.run("discuss");
   assert.match(empty.state.notices[0], /no reply/);

@@ -127,6 +127,15 @@ test("parseSettings validates profiles and preserves inactive provider settings"
   }));
 });
 
+test("Live models are provider-specific and independent of read-aloud models", () => {
+  const base = { version: 1, speed: 1, provider: "api", api, cloud };
+  for (const liveModel of ["gemini-live-1", "gemini-4-live", "gemini-3.8-live"]) {
+    assert.equal(parseSettings({ ...base, api: { ...api, liveModel } }).api.liveModel, liveModel);
+  }
+  assert.throws(() => parseSettings({ ...base, api: { ...api, liveModel: api.model } }));
+  assert.throws(() => parseSettings({ ...base, cloud: { ...cloud, liveModel: "gemini-live-1" } }));
+});
+
 test("saveSettings and loadSettings round-trip atomically", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-read-aloud-settings-"));
   const path = join(dir, "pi-read-aloud.json");
@@ -153,6 +162,8 @@ test("showSettings configures a provider, preserves the other on switch, and con
     "Provider: Google Cloud: example-project (eu)",
     "Gemini Developer API",
     "GEMINI_API_KEY environment variable",
+    "Discussion model: gemini-live-1",
+    "gemini-4-live",
     // Settings pane: preview (confirm false -> stays open), then preview (confirm true)
     "Play a fixed voice sample",
     "Play a fixed voice sample",
@@ -176,6 +187,8 @@ test("showSettings configures a provider, preserves the other on switch, and con
 
   assert.equal(current?.provider, "api");
   assert.equal(current?.api?.auth, "env");
+  assert.equal(current.api.liveModel, "gemini-4-live");
+  assert.equal(current.api.model, "gemini-3.8-flash-lite-tts");
   assert.equal(current?.cloud?.project, "example-project");
   assert.equal(current?.cloud?.location, "eu");
   assert.equal(previews, 1);

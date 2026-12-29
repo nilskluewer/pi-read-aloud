@@ -7,14 +7,22 @@ export const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi"
 export const configPath = join(agentDir, "pi-read-aloud.json");
 export const keyPath = join(agentDir, "vorlesen.key");
 export const models = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"] as const;
+export const apiLiveModels = ["gemini-live-1", "gemini-4-live", "gemini-3.8-live"] as const;
+export const cloudLiveModel = "gemini-3.8-live";
 export const voices = ["Sulafat", "Kore", "Charon", "Aoede", "Puck", "Zephyr"] as const;
 export const locations = ["eu", "us", "global"] as const;
 export type CloudLocation = (typeof locations)[number];
 export type Provider = "api" | "cloud";
 type VoiceSettings = { model: (typeof models)[number]; voice: (typeof voices)[number] };
-export type ApiProfile = VoiceSettings & { auth: "env" | "file" };
+export type ApiProfile = VoiceSettings & { auth: "env" | "file"; liveModel?: (typeof apiLiveModels)[number] };
 export type CloudAuth = { method: "adc" } | { method: "impersonation"; email: string } | { method: "service-account"; path: string };
 export type CloudProfile = VoiceSettings & { auth: CloudAuth; project: string; location: CloudLocation };
+export type LiveProfile = ApiProfile | CloudProfile;
+
+export function liveModel(profile: LiveProfile) {
+	return "project" in profile ? cloudLiveModel : profile.liveModel ?? apiLiveModels[0];
+}
+
 export type Settings = { version: 1; provider: Provider; speed: number; api?: ApiProfile; cloud?: CloudProfile };
 
 export function projectId(value: unknown): string {
@@ -63,9 +71,11 @@ export function parseSettings(value: unknown): Settings {
 	if (data.api !== undefined) {
 		const api = object(data.api);
 		settings.api = { ...voiceSettings(api), auth: option(api.auth, ["env", "file"]) };
+		if (api.liveModel !== undefined) settings.api.liveModel = option(api.liveModel, apiLiveModels);
 	}
 	if (data.cloud !== undefined) {
 		const cloud = object(data.cloud);
+		if (cloud.liveModel !== undefined) option(cloud.liveModel, [cloudLiveModel]);
 		const auth = object(cloud.auth);
 		const method = option(auth.method, ["adc", "impersonation", "service-account"]);
 		settings.cloud = {
@@ -85,7 +95,7 @@ export async function loadSettings(path = configPath): Promise<Settings | undefi
 		return parseSettings(JSON.parse(await readFile(path, "utf8")));
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw new Error(`Could not read ${path}. Fix or move the file before setting up Read Aloud.`);
+		throw new Error(`Could not read ${path}. Fix or move the file before setting up Pi Discuss.`);
 	}
 }
 

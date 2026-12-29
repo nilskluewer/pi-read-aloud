@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-	credentialPath, keyPath, locations, models, projectId, serviceAccountEmail, voices,
+	apiLiveModels, credentialPath, keyPath, liveModel, locations, models, projectId, serviceAccountEmail, voices,
 	type CloudAuth, type CloudProfile, type Provider, type Settings,
 } from "./settings.ts";
 
@@ -57,7 +57,7 @@ async function chooseCloudProject(ui: UI, current?: CloudProfile) {
 }
 
 async function configure(ui: UI, settings?: Settings): Promise<Settings | undefined> {
-	const choice = await select(ui, "Choose where to send reply text for speech", [apiName, cloudName]);
+	const choice = await select(ui, "Choose where to send discussion context, microphone audio and read-aloud text", [apiName, cloudName]);
 	if (!choice) return;
 	const provider: Provider = choice === apiName ? "api" : "cloud";
 	if (settings?.[provider]) return { ...settings, provider };
@@ -96,16 +96,17 @@ export async function showSettings(ui: UI, actions: PaneActions) {
 		const provider = `Provider: ${providerLabel(settings)}`;
 		const auth = `Authentication: ${settings.provider === "cloud" ? authNames[settings.cloud!.auth.method]
 			: settings.api!.auth === "env" ? "GEMINI_API_KEY" : "vorlesen.key"}`;
-		const model = `Model: ${profile.model}`;
+		const live = `Discussion model: ${liveModel(profile)}`;
+		const model = `Read-aloud model: ${profile.model}`;
 		const voice = `Voice: ${profile.voice}`;
 		const speed = `Speed: ${settings.speed}×`;
 		const toggle = actions.enabled() ? "Turn read-aloud off" : "Turn read-aloud on for this session";
 		const project = "Change Google Cloud project or location";
 		const preview = "Play a fixed voice sample";
-		const choices = [toggle, provider, model, voice, speed, auth];
+		const choices = [provider, live, voice, auth, toggle, model, speed];
 		if (settings.provider === "cloud") choices.push(project);
 		choices.push(preview, "Close");
-		const choice = await ui.select("Pi Read Aloud settings", choices);
+		const choice = await ui.select("Pi Discuss settings", choices);
 		if (!choice || choice === "Close") return;
 		try {
 			if (choice === toggle) {
@@ -121,6 +122,14 @@ export async function showSettings(ui: UI, actions: PaneActions) {
 			}
 			let next: Settings | undefined;
 			if (choice === provider) next = await configure(ui, settings);
+			if (choice === live) {
+				if (settings.provider === "cloud") {
+					ui.notify(`Google Cloud uses ${liveModel(profile)}. For other Live models, choose Gemini Developer API.`, "info");
+					continue;
+				}
+				const value = await select(ui, "Gemini Live discussion model", apiLiveModels, liveModel(settings.api!));
+				if (value) next = { ...settings, api: { ...settings.api!, liveModel: value } };
+			}
 			if (choice === model || choice === voice) {
 				const edited = { model: profile.model, voice: profile.voice };
 				if (choice === model) {
@@ -157,7 +166,7 @@ export async function showSettings(ui: UI, actions: PaneActions) {
 			}
 			if (next) await actions.save(next);
 		} catch (error) {
-			ui.notify(error instanceof Error ? error.message : "Could not update Read Aloud settings.", "warning");
+			ui.notify(error instanceof Error ? error.message : "Could not update Pi Discuss settings.", "warning");
 		}
 	}
 }
