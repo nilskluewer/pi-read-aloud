@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { keyPath, type ApiProfile, type CloudProfile, type CloudAuth } from "./settings.ts";
 const style = "Warm, calm and natural. Read at a conversational pace.";
 
-const cloudHosts = {
+export const cloudHosts = {
 	global: "aiplatform.googleapis.com",
 	us: "aiplatform.us.rep.googleapis.com",
 	eu: "aiplatform.eu.rep.googleapis.com",
@@ -81,7 +81,7 @@ async function createClient(auth: CloudAuth) {
 	return new Impersonated({ sourceClient, targetPrincipal: auth.email, targetScopes: scopes });
 }
 
-async function accessToken(auth: CloudAuth) {
+export async function accessToken(auth: CloudAuth) {
 	try {
 		let client = clients.get(auth);
 		if (!client) {
