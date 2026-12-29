@@ -43,13 +43,22 @@ You can switch between providers in the settings pane without losing the other p
 | Command | Effect |
 | --- | --- |
 | `/read-aloud` or `/vorlesen` | Open setup (first run) or the settings pane (provider, model, voice, speed, auth, Cloud project/location, fixed-sample preview, toggle). |
-| `/read-aloud toggle` or `/vorlesen toggle` | Turn spoken replies on or off for the current session without opening the pane. |
+| `/read-aloud toggle` or `/vorlesen toggle` | Turn spoken replies on or off for the current session without opening the pane. Turning it on while Pi is idle also reads the last finished reply aloud. |
 | `/read-aloud 1.25` | Update playback speed (0.75×–2.5×). |
 | `/vorlesen tempo` | Show the current playback speed. |
+| `/discuss` or `/besprechen` (`Ctrl+Shift+V`) | Talk about the last reply by voice in a native Pi overlay on macOS (or browser on Windows / `/discuss browser`) and send the verbatim transcript to Pi when you end (Google Cloud provider only). |
 
 Supported models are `gemini-3.8-flash-lite-tts` and `gemini-3.8-flash-tts`, with voices `Sulafat`, `Kore`, `Charon`, `Aoede`, `Puck`, and `Zephyr`.
 
-Speech starts off in every new session and turns off automatically if you change the active provider or profile. While enabled, the extension sends cleaned, truncated reply text (fenced code removed, link URLs stripped, API key scrubbed if present) to your selected provider. Don't enable it for replies you don't want sent to Google. Playback is local on Windows (PowerShell) and macOS (`afplay`) with best-effort Spotify pause and resume. Starting another turn or turning speech off stops current playback.
+Speech starts off in every new session and turns off automatically if you change the active provider or profile. While enabled, the extension streams cleaned, truncated reply chunks (fenced code removed, link URLs stripped, API key scrubbed if present) to your selected provider as Pi generates sentences, and reads the last finished reply immediately if turned on while idle. Intermediate text before tool calls is discarded. Don't enable it for replies you don't want sent to Google. Playback is local on Windows (PowerShell) and macOS (`afplay`) with best-effort Spotify pause and resume across the full reply. Starting another turn or turning speech off stops current playback.
+
+## Discuss a reply by voice
+
+`/discuss` (or `Ctrl+Shift+V`) opens a centered Pi TUI overlay on macOS using a native CoreAudio (`AVAudioEngine`) helper — no browser tab needed. On Windows (or with `/discuss browser`), it opens a local browser page on `127.0.0.1`.
+
+Gemini Live (`gemini-3.8-live`) sums up the last reply and discusses open decisions with you by voice. When you press **Enter** (or **End & send** in the browser) after speaking, the full verbatim transcript (`user:` / `assistant:` turns, unchanged) is sent to Pi as a user message prefixed with `[Voice discussion]`. Press **Esc** (or **Discard**) to close without sending. In the TUI overlay, press **`m`** (or `Space`) to mute/unmute, **`h`** to toggle Headphones mode (disables hardware VoiceProcessingIO AEC for cleaner headphone playback), and **`↑`/`↓`** to scroll. While a discussion is open, read-aloud stays quiet.
+
+Discussions use the project, location, voice and authentication of the Google Cloud profile. `eu` keeps requests on the EU multi-region endpoint. While a discussion runs, microphone audio and recent conversation context (the latest reply up to 12,000 characters plus prior user/assistant turns and edited file names up to 24,000 characters total, excluding raw tool outputs) go to Google Cloud. The session closes at the latest after 10 minutes and shows a running cost estimate based on list prices.
 
 ## Development
 

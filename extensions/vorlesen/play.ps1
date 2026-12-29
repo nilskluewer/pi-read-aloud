@@ -1,11 +1,13 @@
 param(
-    [Parameter(Mandatory = $true)][string]$WavePath,
+    [string]$WavePath = '',
+    [string]$QueueDir = '',
     [Parameter(Mandatory = $true)][string]$StopPath,
     [Parameter(Mandatory = $true)][int]$OwnerId,
     [string]$Rate = '1'
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not $WavePath -and -not $QueueDir) { throw 'Either WavePath or QueueDir is required' }
 $speed = [double]::Parse($Rate, [Globalization.CultureInfo]::InvariantCulture)
 if ([double]::IsNaN($speed) -or $speed -lt 0.75 -or $speed -gt 2.5) { throw 'Invalid speech playback rate' }
 
@@ -18,6 +20,8 @@ public static class PiWave {
     public static extern int mciSendString(string command, StringBuilder response, int size, System.IntPtr callback);
 }
 '@
+} else {
+    Add-Type -AssemblyName PresentationCore
 }
 
 function Invoke-Mci([string]$Command) {
@@ -46,39 +50,67 @@ function Test-Stopped {
     return [IO.File]::Exists($StopPath) -or $owner.HasExited
 }
 
+function Update-MediaPlayer($Player) {
+    # Deliver WPF media events on the STA thread while keeping cancellation responsive.
+    $null = $Player.Dispatcher.Invoke([Action]{}, [Windows.Threading.DispatcherPriority]::Background)
+}
+
+function Play-WaveFile([string]$Path) {
+    if ($speed -eq 1) {
+        $opened = $false
+        try {
+            $null = Invoke-Mci ('open "' + $Path + '" type waveaudio alias pi_tts')
+            $opened = $true
+            if (Test-Stopped) { return }
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $null = Invoke-Mci 'play pi_tts'
+            while ((Invoke-Mci 'status pi_tts mode') -eq 'playing' -and -not (Test-Stopped)) {
+                if ($clock.Elapsed.TotalMinutes -gt 8) { throw 'Speech playback timed out' }
+                Start-Sleep -Milliseconds 100
+            }
+        } finally {
+            if ($opened) {
+                try { $null = Invoke-Mci 'close pi_tts' } catch {}
+            }
+        }
+        return
+    }
+
+    $player = [Windows.Media.MediaPlayer]::new()
+    $script:media = @{ Open = $false; Ended = $false; Failed = $false }
+    try {
+        $player.add_MediaOpened({ $script:media.Open = $true })
+        $player.add_MediaEnded({ $script:media.Ended = $true })
+        $player.add_MediaFailed({ $script:media.Failed = $true })
+        $player.Open([uri]$Path)
+        $openClock = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $script:media.Open -and -not $script:media.Failed -and -not (Test-Stopped) -and $openClock.Elapsed.TotalSeconds -lt 5) {
+            Update-MediaPlayer $player
+            Start-Sleep -Milliseconds 25
+        }
+        if (Test-Stopped) { return }
+        if (-not $script:media.Open -or $script:media.Failed) { throw 'Windows could not open speech audio' }
+
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $player.SpeedRatio = $speed
+        $player.Play()
+        while (-not $script:media.Ended -and -not $script:media.Failed -and -not (Test-Stopped)) {
+            if ($clock.Elapsed.TotalMinutes -gt 12) { throw 'Speech playback timed out' }
+            Update-MediaPlayer $player
+            Start-Sleep -Milliseconds 50
+        }
+        if ($script:media.Failed) { throw 'Windows speech playback failed' }
+    } finally {
+        try { $player.Close() } catch {}
+    }
+}
+
 $owner = Get-Process -Id $OwnerId -ErrorAction SilentlyContinue
 if (-not $owner -or (Test-Stopped)) { exit 0 }
 $spotify = $null
 $paused = $false
-$opened = $false
-$player = $null
-
-function Update-MediaPlayer {
-    # Deliver WPF media events on the STA thread while keeping cancellation responsive.
-    $null = $player.Dispatcher.Invoke([Action]{}, [Windows.Threading.DispatcherPriority]::Background)
-}
 
 try {
-    if ($speed -eq 1) {
-        $null = Invoke-Mci ('open "' + $WavePath + '" type waveaudio alias pi_tts')
-        $opened = $true
-    } else {
-        Add-Type -AssemblyName PresentationCore
-        $player = [Windows.Media.MediaPlayer]::new()
-        $media = @{ Open = $false; Ended = $false; Failed = $false }
-        $player.add_MediaOpened({ $media.Open = $true })
-        $player.add_MediaEnded({ $media.Ended = $true })
-        $player.add_MediaFailed({ $media.Failed = $true })
-        $player.Open([uri]$WavePath)
-        $openClock = [Diagnostics.Stopwatch]::StartNew()
-        while (-not $media.Open -and -not $media.Failed -and -not (Test-Stopped) -and $openClock.Elapsed.TotalSeconds -lt 5) {
-            Update-MediaPlayer
-            Start-Sleep -Milliseconds 25
-        }
-        if (Test-Stopped) { return }
-        if (-not $media.Open -or $media.Failed) { throw 'Windows could not open speech audio' }
-    }
-    if (Test-Stopped) { return }
     try {
         Add-Type -AssemblyName System.Runtime.WindowsRuntime
         $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -104,30 +136,25 @@ try {
     } catch { Write-Output 'spotify-pause-failed' }
     if (Test-Stopped) { return }
 
-    $clock = [Diagnostics.Stopwatch]::StartNew()
-    if ($player) {
-        $player.SpeedRatio = $speed
-        $player.Play()
-        while (-not $media.Ended -and -not $media.Failed -and -not (Test-Stopped)) {
-            if ($clock.Elapsed.TotalMinutes -gt 12) { throw 'Speech playback timed out' }
-            Update-MediaPlayer
-            Start-Sleep -Milliseconds 50
+    if ($QueueDir) {
+        $donePath = Join-Path $QueueDir 'done'
+        $index = 0
+        while (-not (Test-Stopped)) {
+            $nextWave = Join-Path $QueueDir ('{0:D4}.wav' -f $index)
+            $waitClock = [Diagnostics.Stopwatch]::StartNew()
+            while (-not [IO.File]::Exists($nextWave) -and -not [IO.File]::Exists($donePath) -and -not (Test-Stopped)) {
+                if ($waitClock.Elapsed.TotalMinutes -gt 5) { throw 'Timed out waiting for next speech chunk' }
+                Start-Sleep -Milliseconds 30
+            }
+            if (Test-Stopped) { break }
+            if (-not [IO.File]::Exists($nextWave)) { break }
+            Play-WaveFile $nextWave
+            $index++
         }
-        if ($media.Failed) { throw 'Windows speech playback failed' }
     } else {
-        $null = Invoke-Mci 'play pi_tts'
-        while ((Invoke-Mci 'status pi_tts mode') -eq 'playing' -and -not (Test-Stopped)) {
-            if ($clock.Elapsed.TotalMinutes -gt 8) { throw 'Speech playback timed out' }
-            Start-Sleep -Milliseconds 100
-        }
+        Play-WaveFile $WavePath
     }
 } finally {
-    if ($player) {
-        try { $player.Close() } catch {}
-    }
-    if ($opened) {
-        try { $null = Invoke-Mci 'close pi_tts' } catch {}
-    }
     if ($paused) {
         try {
             $info = $spotify.GetPlaybackInfo()

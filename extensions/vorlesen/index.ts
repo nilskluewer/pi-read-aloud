@@ -1,84 +1,253 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { readApiKey, synthesize, synthesizeCloud } from "./speech.ts";
-import { loadSettings, saveSettings, type Settings } from "./settings.ts";
+import { StreamChunker, speechText, splitSpeechChunks } from "./chunker.ts";
+import { openUrl, startDiscussion, type Discussion } from "./discussion.ts";
+import { buildDiscussionContext } from "./live.ts";
+import { runOverlayDiscussion } from "./overlay.ts";
 import { providerLabel, showSettings } from "./pane.ts";
-import { ensureSupportedPlatform, play } from "./player.ts";
+import { ensureSupportedPlatform, playStream } from "./player.ts";
+import { loadSettings, saveSettings, type Settings } from "./settings.ts";
+import { readApiKey, synthesize, synthesizeCloud } from "./speech.ts";
 
-const maxText = 3500;
+export { speechText };
+
 const sample = "Hello, this is a preview of Pi Read Aloud. This is how the selected voice sounds.";
+const maxConcurrentTts = 2;
+
+export interface VorlesenDeps {
+	readApiKey: typeof readApiKey;
+	synthesize: typeof synthesize;
+	synthesizeCloud: typeof synthesizeCloud;
+	loadSettings: typeof loadSettings;
+	saveSettings: typeof saveSettings;
+	ensureSupportedPlatform: typeof ensureSupportedPlatform;
+	playStream: typeof playStream;
+	startDiscussion: typeof startDiscussion;
+	openUrl: typeof openUrl;
+	runOverlayDiscussion: typeof runOverlayDiscussion;
+	supportsNativeOverlay: () => boolean;
+}
+
+const defaultDeps: VorlesenDeps = {
+	readApiKey,
+	synthesize,
+	synthesizeCloud,
+	loadSettings,
+	saveSettings,
+	ensureSupportedPlatform,
+	playStream,
+	startDiscussion,
+	openUrl,
+	runOverlayDiscussion,
+	supportsNativeOverlay: () => process.platform === "darwin",
+};
+
+type ChunkResult = { ok: true; wav: Buffer } | { ok: false; error: unknown };
+
+interface PendingJob {
+	text: string;
+	resolve: (result: ChunkResult) => void;
+}
+
+interface SpeechPipeline {
+	push(text: string): void;
+	finish(): void;
+	abort(): void;
+	done: Promise<void>;
+}
+
+interface StreamSession {
+	chunker: StreamChunker;
+	pipeline?: SpeechPipeline;
+	hasTextBlock: boolean;
+	hadStreamEvents: boolean;
+	discarded: boolean;
+	completed: boolean;
+}
 
 function lastAssistant(ctx: ExtensionContext) {
 	return ctx.sessionManager.getBranch().findLast((entry) =>
 		entry.type === "message" && entry.message.role === "assistant");
 }
 
-export function speechText(markdown: string) {
-	const text = markdown
-		.replace(/^[ \t]*(```+|~~~+)[^\n]*\n[\s\S]*?(?:^[ \t]*\1[ \t]*$|(?![\s\S]))/gm, "")
-		.replace(/!\[[^\]\n]*\]\([^)\n]*\)/g, "")
-		.replace(/\[([^\]\n]+)\]\([^)\n]*\)/g, "$1")
-		.replace(/https?:\/\/\S+/gi, "")
-		.replace(/<[^<>\n]*>/g, "")
-		.replace(/^[ \t]{0,3}#{1,6}\s+/gm, "")
-		.replace(/^[ \t]*[-*+]\s+/gm, "")
-		.replace(/^[ \t]*\|[ :|–-]+\|[ \t]*$/gm, "")
-		.replace(/\s*\|\s*/g, ". ")
-		.replace(/[`*_]/g, "")
-		.replace(/\n{3,}/g, "\n\n")
-		.trim();
-	if (text.length <= maxText) return text;
-	const end = text.slice(0, maxText).search(/\s+\S*$/);
-	return text.slice(0, end > 0 ? end : maxText).trimEnd() + " … Der Rest steht im Chat.";
+function assistantMarkdown(message: { content: Array<{ type: string; text?: string }> }) {
+	return message.content.flatMap(part => part.type === "text" && typeof part.text === "string" ? [part.text] : []).join("\n\n");
 }
 
-export default function vorlesen(pi: ExtensionAPI) {
+function isIdle(ctx: ExtensionContext) {
+	return typeof ctx.isIdle === "function" ? ctx.isIdle() : true;
+}
+
+export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDeps> = {}) {
+	const deps: VorlesenDeps = { ...defaultDeps, ...overrides };
 	let enabled = false;
 	let loaded = false;
 	let settings: Settings | undefined;
 	let previousAnswerId: string | undefined;
-	let active: { controller: AbortController; done: Promise<void> } | undefined;
+	let active: SpeechPipeline | undefined;
+	let streamSession: StreamSession | undefined;
+	let discussion: Discussion | undefined;
 
 	function status(ctx: ExtensionContext) {
 		ctx.ui.setStatus("vorlesen", enabled && settings
 			? `Read Aloud: ${providerLabel(settings)} · ${settings.speed}×` : undefined);
 	}
 
+	function cancelStream() {
+		if (!streamSession) return;
+		streamSession.discarded = true;
+		streamSession.pipeline?.abort();
+		streamSession.pipeline = undefined;
+	}
+
 	function stop(ctx: ExtensionContext) {
 		enabled = false;
-		active?.controller.abort();
+		cancelStream();
+		streamSession = undefined;
+		active?.abort();
 		status(ctx);
 	}
 
-	function queueSpeech(ctx: ExtensionContext, target: Settings, source: string, preview = false) {
-		ensureSupportedPlatform();
+	function startPipeline(ctx: ExtensionContext, target: Settings, preview = false): SpeechPipeline {
+		deps.ensureSupportedPlatform();
 		const previous = active;
-		previous?.controller.abort();
+		previous?.abort();
+
 		const controller = new AbortController();
 		const signal = controller.signal;
 		const warn = (message: string) => ctx.ui.notify(message, "warning");
+		const pendingJobs: PendingJob[] = [];
+		const slots: Array<Promise<ChunkResult>> = [];
+		let inFlight = 0;
+		let finished = false;
+		let cancelled = false;
+		let notifySlot: (() => void) | undefined;
+		let apiKeyPromise: Promise<string> | undefined;
+
+		const wake = () => {
+			const resolve = notifySlot;
+			notifySlot = undefined;
+			resolve?.();
+		};
+
+		const synthesizeChunk = async (text: string) => {
+			signal.throwIfAborted();
+			if (target.provider === "api") {
+				const profile = target.api!;
+				if (!apiKeyPromise) apiKeyPromise = deps.readApiKey(profile.auth);
+				const key = await apiKeyPromise;
+				signal.throwIfAborted();
+				const safeText = preview ? text : text.replaceAll(key, "[key removed]");
+				return deps.synthesize(safeText, key, profile, signal);
+			}
+			return deps.synthesizeCloud(text, target.cloud!, signal);
+		};
+
+		const pump = () => {
+			while (inFlight < maxConcurrentTts && pendingJobs.length > 0 && !signal.aborted) {
+				const job = pendingJobs.shift()!;
+				inFlight++;
+				synthesizeChunk(job.text)
+					.then(
+						wav => job.resolve({ ok: true, wav }),
+						error => job.resolve({ ok: false, error }),
+					)
+					.finally(() => {
+						inFlight--;
+						pump();
+					});
+			}
+		};
+
+		const abort = () => {
+			if (cancelled) return;
+			cancelled = true;
+			controller.abort();
+			while (pendingJobs.length > 0) {
+				pendingJobs.shift()!.resolve({ ok: false, error: signal.reason });
+			}
+			wake();
+		};
+
+		const push = (text: string) => {
+			if (finished || cancelled || signal.aborted || !text.trim()) return;
+			const slot = new Promise<ChunkResult>(resolve => {
+				pendingJobs.push({ text, resolve });
+			});
+			slots.push(slot);
+			pump();
+			wake();
+		};
+
+		const finish = () => {
+			if (finished) return;
+			finished = true;
+			wake();
+		};
+
+		async function* audioChunks() {
+			let cursor = 0;
+			for (;;) {
+				while (cursor === slots.length && !finished && !signal.aborted) {
+					await new Promise<void>(resolve => { notifySlot = resolve; });
+				}
+				signal.throwIfAborted();
+				if (cursor === slots.length && finished) return;
+				const result = await slots[cursor++];
+				signal.throwIfAborted();
+				if (!result.ok) {
+					controller.abort(result.error);
+					while (pendingJobs.length > 0) {
+						pendingJobs.shift()!.resolve({ ok: false, error: result.error });
+					}
+					throw result.error;
+				}
+				yield result.wav;
+			}
+		}
+
 		const done = (async () => {
 			await previous?.done;
 			signal.throwIfAborted();
-			let wav: Buffer;
-			if (target.provider === "api") {
-				const profile = target.api!;
-				const key = await readApiKey(profile.auth);
-				signal.throwIfAborted();
-				const text = preview ? source : speechText(source.replaceAll(key, "[key removed]"));
-				if (!text) return;
-				wav = await synthesize(text, key, profile, signal);
-			} else {
-				const text = preview ? source : speechText(source);
-				if (!text) return;
-				wav = await synthesizeCloud(text, target.cloud!, signal);
-			}
-			await play(wav, target.speed, signal, warn);
+			await deps.playStream(audioChunks(), target.speed, signal, warn);
 		})().catch(error => {
-			if (!signal.aborted) warn(error instanceof Error ? error.message : "Read Aloud failed.");
+			if (!cancelled) warn(error instanceof Error ? error.message : "Read Aloud failed.");
 		}).finally(() => {
-			if (active?.controller === controller) active = undefined;
+			if (active === pipeline) active = undefined;
 		});
-		active = { controller, done };
+
+		const pipeline: SpeechPipeline = { push, finish, abort, done };
+		active = pipeline;
+		return pipeline;
+	}
+
+	function queueChunks(ctx: ExtensionContext, target: Settings, chunks: string[], preview = false) {
+		if (chunks.length === 0) return;
+		const pipeline = startPipeline(ctx, target, preview);
+		for (const chunk of chunks) pipeline.push(chunk);
+		pipeline.finish();
+	}
+
+	function queueSpeech(ctx: ExtensionContext, target: Settings, source: string, preview = false) {
+		if (preview) {
+			queueChunks(ctx, target, [source], true);
+			return;
+		}
+		const chunks = splitSpeechChunks(source);
+		queueChunks(ctx, target, chunks, false);
+	}
+
+	function dispatchStreamChunks(ctx: ExtensionContext, session: StreamSession, chunks: string[]) {
+		if (!settings || chunks.length === 0) return;
+		if (!session.pipeline) session.pipeline = startPipeline(ctx, settings);
+		for (const chunk of chunks) session.pipeline.push(chunk);
+	}
+
+	function finalizeStream(ctx: ExtensionContext, session: StreamSession) {
+		if (session.completed || session.discarded) return;
+		const remaining = session.chunker.flush();
+		dispatchStreamChunks(ctx, session, remaining);
+		session.pipeline?.finish();
+		session.completed = true;
 	}
 
 	const command = {
@@ -86,7 +255,7 @@ export default function vorlesen(pi: ExtensionAPI) {
 		handler: async (args: string, ctx: ExtensionContext) => {
 			try {
 				if (!loaded) {
-					settings = await loadSettings();
+					settings = await deps.loadSettings();
 					loaded = true;
 				}
 				const toggle = async () => {
@@ -95,23 +264,41 @@ export default function vorlesen(pi: ExtensionAPI) {
 						ctx.ui.notify("Read Aloud is off.", "info");
 						return;
 					}
-					ensureSupportedPlatform();
+					deps.ensureSupportedPlatform();
 					if (!settings) throw new Error("Run /read-aloud to choose a provider first.");
-					if (settings.provider === "api") await readApiKey(settings.api!.auth);
+					let apiKey: string | undefined;
+					if (settings.provider === "api") apiKey = await deps.readApiKey(settings.api!.auth);
 					enabled = true;
 					status(ctx);
-					ctx.ui.notify(`Read Aloud is on. Finished reply text will be sent to ${providerLabel(settings)}.`, "info");
+					if (isIdle(ctx)) {
+						const entry = lastAssistant(ctx);
+						if (entry && entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "stop") {
+							const markdown = assistantMarkdown(entry.message);
+							const source = apiKey ? markdown.replaceAll(apiKey, "[key removed]") : markdown;
+							const chunks = splitSpeechChunks(source);
+							if (chunks.length > 0) {
+								previousAnswerId = entry.id;
+								queueChunks(ctx, settings, chunks);
+								ctx.ui.notify(`Read Aloud is on. Reading the last reply via ${providerLabel(settings)}.`, "info");
+								return;
+							}
+						}
+					}
+					ctx.ui.notify(`Read Aloud is on. Reply text will be sent to ${providerLabel(settings)}.`, "info");
 				};
 				const save = async (next: Settings) => {
 					const changedRoute = !settings || settings.provider !== next.provider
 						|| JSON.stringify(settings[settings.provider]) !== JSON.stringify(next[next.provider]);
-					await saveSettings(next);
+					await deps.saveSettings(next);
 					settings = next;
 					if (changedRoute && enabled) {
 						stop(ctx);
 						ctx.ui.notify("Read Aloud is off after the provider or profile change. Turn it back on when ready.", "info");
 					} else {
-						if (changedRoute) active?.controller.abort();
+						if (changedRoute) {
+							cancelStream();
+							active?.abort();
+						}
 						status(ctx);
 					}
 				};
@@ -146,22 +333,147 @@ export default function vorlesen(pi: ExtensionAPI) {
 	pi.registerCommand("read-aloud", command);
 	pi.registerCommand("vorlesen", { ...command, description: "Vorlese-Einstellungen öffnen, oder /vorlesen toggle" });
 
+	let overlayActive = false;
+	const discuss = {
+		description: "Discuss the last reply by voice and send the transcript to Pi",
+		handler: async (args: string, ctx: ExtensionContext) => {
+			try {
+				if (!loaded) {
+					settings = await deps.loadSettings();
+					loaded = true;
+				}
+				if (settings?.provider !== "cloud") throw new Error("Voice discussions need the Google Cloud provider. Choose it in /read-aloud.");
+				const material = buildDiscussionContext(ctx.sessionManager.getBranch());
+				if (!material) throw new Error("There is no reply to discuss yet.");
+				discussion?.close();
+				cancelStream();
+				active?.abort();
+
+				const forceBrowser = args.trim().toLowerCase() === "browser";
+				if (!forceBrowser && ctx.hasUI && typeof ctx.ui.custom === "function" && deps.supportsNativeOverlay()) {
+					if (overlayActive) return;
+					overlayActive = true;
+					try {
+						const result = await deps.runOverlayDiscussion(ctx, { profile: settings.cloud!, reply: material });
+						const sent = Boolean(result.transcript);
+						if (result.transcript) {
+							pi.sendUserMessage(`[Voice discussion]\n${result.transcript}`, isIdle(ctx) ? undefined : { deliverAs: "followUp" });
+						}
+						if (result.seconds > 0 || result.error) {
+							const suffix = sent ? " Transcript sent." : "";
+							ctx.ui.notify(`Discussion ended after ${result.seconds} s, about $${result.usd.toFixed(3)}.${suffix}${result.error ? ` ${result.error}` : ""}`, result.error ? "warning" : "info");
+						}
+					} finally {
+						overlayActive = false;
+					}
+					return;
+				}
+
+				const current = await deps.startDiscussion({
+					profile: settings.cloud!,
+					reply: material,
+					send: transcript => pi.sendUserMessage(`[Voice discussion]\n${transcript}`, isIdle(ctx) ? undefined : { deliverAs: "followUp" }),
+					ended: ({ seconds, usd, sent, error }) => {
+						if (discussion === current) discussion = undefined;
+						if (seconds > 0 || error) {
+							const suffix = sent ? " Transcript sent." : "";
+							ctx.ui.notify(`Discussion ended after ${seconds} s, about $${usd.toFixed(3)}.${suffix}${error ? ` ${error}` : ""}`, error ? "warning" : "info");
+						}
+					},
+				});
+				discussion = current;
+				deps.openUrl(current.url);
+				ctx.ui.notify(`Discussion page: ${current.url}`, "info");
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : "The discussion could not start.", "warning");
+			}
+		},
+	};
+	pi.registerCommand("discuss", discuss);
+	pi.registerCommand("besprechen", { ...discuss, description: "Letzte Antwort per Sprache besprechen und das Transkript an Pi senden" });
+	pi.registerShortcut?.("ctrl+shift+v", {
+		description: "Discuss the last reply by voice",
+		handler: ctx => discuss.handler("", ctx),
+	});
+
 	pi.on("agent_start", (_event, ctx) => {
-		active?.controller.abort();
+		cancelStream();
+		streamSession = undefined;
+		active?.abort();
 		previousAnswerId = lastAssistant(ctx)?.id;
 	});
 
+	pi.on("message_start", (event) => {
+		if (!enabled || !settings || discussion || overlayActive || event.message.role !== "assistant") return;
+		cancelStream();
+		streamSession = {
+			chunker: new StreamChunker(),
+			hasTextBlock: false,
+			hadStreamEvents: false,
+			discarded: false,
+			completed: false,
+		};
+	});
+
+	pi.on("message_update", (event, ctx) => {
+		if (!enabled || !settings || !streamSession || streamSession.discarded) return;
+		const update = event.assistantMessageEvent;
+		if (update.type === "text_start") {
+			if (streamSession.hasTextBlock) {
+				dispatchStreamChunks(ctx, streamSession, streamSession.chunker.push("\n\n"));
+			}
+			streamSession.hasTextBlock = true;
+			return;
+		}
+		if (update.type === "text_delta") {
+			streamSession.hadStreamEvents = true;
+			dispatchStreamChunks(ctx, streamSession, streamSession.chunker.push(update.delta));
+			return;
+		}
+		if (update.type === "toolcall_start" || update.type === "error") {
+			cancelStream();
+			return;
+		}
+		if (update.type === "done") {
+			if (update.reason === "stop") {
+				finalizeStream(ctx, streamSession);
+			} else {
+				cancelStream();
+			}
+		}
+	});
+
+	pi.on("message_end", (event, ctx) => {
+		if (!streamSession || event.message.role !== "assistant" || streamSession.discarded) return;
+		const stopReason = "stopReason" in event.message ? event.message.stopReason : undefined;
+		if (stopReason === "stop") {
+			if (streamSession.hadStreamEvents) finalizeStream(ctx, streamSession);
+		} else if (stopReason) {
+			cancelStream();
+		}
+	});
+
 	pi.on("agent_settled", (event, ctx) => {
-		if (!enabled || !settings || event.aborted) return;
+		const session = streamSession;
+		streamSession = undefined;
+		if (event.aborted) {
+			session?.pipeline?.abort();
+			return;
+		}
+		if (!discussion && (overlayActive || !enabled || !settings)) return;
 		const entry = lastAssistant(ctx);
 		if (!entry || entry.type !== "message" || entry.id === previousAnswerId
 			|| entry.message.role !== "assistant" || entry.message.stopReason !== "stop") return;
 		previousAnswerId = entry.id;
-		const markdown = entry.message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n\n");
-		if (markdown.trim()) queueSpeech(ctx, settings, markdown);
+		if (session && !session.discarded && session.completed) return;
+		const markdown = assistantMarkdown(entry.message);
+		if (!markdown.trim()) return;
+		if (discussion) discussion.agentReplied(markdown);
+		else if (settings) queueSpeech(ctx, settings, markdown);
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
+		discussion?.close();
 		stop(ctx);
 		await active?.done;
 		settings = undefined;

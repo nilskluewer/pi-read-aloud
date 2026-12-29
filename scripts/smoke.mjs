@@ -20,28 +20,35 @@ try {
   run(npm, ["install", "--omit=peer", "--no-audit", "--no-fund", join(tmp, pack.filename)], tmp);
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   const installed = join(tmp, "node_modules", ...pkg.name.split("/"));
-  for (const file of ["index.ts", "settings.ts", "speech.ts", "pane.ts", "player.ts", "play.ps1"]) {
+  for (const file of ["index.ts", "chunker.ts", "settings.ts", "speech.ts", "pane.ts", "player.ts", "play.ps1", "live.ts", "discussion.ts", "discussion.html", "audio-macos.swift", "audio-macos.ts", "overlay.ts"]) {
     assert(existsSync(join(installed, "extensions/vorlesen", file)), `Missing ${file}`);
   }
-  assert(
-    existsSync(join(tmp, "node_modules/google-auth-library/package.json")) ||
-    existsSync(join(installed, "node_modules/google-auth-library/package.json")),
-    "Missing google-auth-library"
-  );
+  for (const dep of ["google-auth-library", "ws"]) {
+    assert(
+      existsSync(join(tmp, "node_modules", dep, "package.json")) ||
+      existsSync(join(installed, "node_modules", dep, "package.json")),
+      `Missing ${dep}`
+    );
+  }
   const piManifest = join(run(npm, ["root", "-g"], tmp), "@earendil-works/pi-coding-agent/package.json");
-  const bin = JSON.parse(readFileSync(piManifest, "utf8")).bin;
-  const cli = resolve(dirname(piManifest), typeof bin === "string" ? bin : bin.pi);
-  const output = run(cli, ["--mode", "rpc", "--offline", "--no-session", "--no-extensions", "--no-skills",
-    "--no-prompt-templates", "--no-themes", "--no-context-files", "-e", join(installed, pkg.pi.extensions[0])],
-    tmp, '{"type":"get_commands"}\n');
+  const piArgs = ["--mode", "rpc", "--offline", "--no-session", "--no-extensions", "--no-skills",
+    "--no-prompt-templates", "--no-themes", "--no-context-files", "-e", join(installed, pkg.pi.extensions[0])];
+  const output = existsSync(piManifest)
+    ? run(resolve(dirname(piManifest), (() => { const b = JSON.parse(readFileSync(piManifest, "utf8")).bin; return typeof b === "string" ? b : b.pi; })()), piArgs, tmp, '{"type":"get_commands"}\n')
+    : (() => {
+      const result = spawnSync(process.platform === "win32" ? "pi.cmd" : "pi", piArgs, { cwd: tmp, input: '{"type":"get_commands"}\n', encoding: "utf8", timeout: 30000 });
+      if (result.error) throw result.error;
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    })();
   const response = output.split(/\r?\n/).flatMap(line => {
     try { return [JSON.parse(line)]; } catch { return []; }
   }).find(event => event.type === "response" && event.command === "get_commands");
   assert(response?.success, output);
-  for (const name of ["read-aloud", "vorlesen"]) {
+  for (const name of ["read-aloud", "vorlesen", "discuss", "besprechen"]) {
     assert(response.data.commands.some(command => command.source === "extension" && command.name === name), output);
   }
-  console.log("Packed extension registers /read-aloud and /vorlesen in Pi.");
+  console.log("Packed extension registers its commands in Pi.");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
