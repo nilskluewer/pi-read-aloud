@@ -136,6 +136,27 @@ test("Live models are provider-specific and independent of read-aloud models", (
   assert.throws(() => parseSettings({ ...base, cloud: { ...cloud, liveModel: "gemini-live-1" } }));
 });
 
+test("Pi Voice Discuss reads legacy profiles until the new settings are saved", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-voice-discuss-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const prev = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  try {
+    const settings = await import("../extensions/vorlesen/settings.ts?migration");
+    const legacy = join(dir, "pi-read-aloud.json");
+    const initial = { version: 1, speed: 1, provider: "cloud", api, cloud };
+    await saveSettings(initial, legacy);
+    assert.deepEqual(await settings.loadSettings(), initial);
+    await settings.saveSettings({ ...initial, provider: "api" });
+    assert.equal(settings.configPath, join(dir, "pi-voice-discuss.json"));
+    assert.equal((await settings.loadSettings()).provider, "api");
+    assert.deepEqual(await loadSettings(legacy), initial);
+  } finally {
+    if (prev === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prev;
+  }
+});
+
 test("saveSettings and loadSettings round-trip atomically", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-read-aloud-settings-"));
   const path = join(dir, "pi-read-aloud.json");

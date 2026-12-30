@@ -1,5 +1,5 @@
 {
-  "name": "@nilskluewer/pi-discuss",
+  "name": "@nilskluewer/pi-voice-discuss",
   "version": "0.3.0",
   "description": "Discuss Pi replies by voice with Gemini Live and send the transcript back to Pi. Includes streaming read-aloud (TTS) via the Gemini Developer API or Google Cloud (Vertex AI).",
   "type": "module",

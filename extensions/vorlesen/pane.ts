@@ -106,7 +106,7 @@ export async function showSettings(ui: UI, actions: PaneActions) {
 		const choices = [provider, live, voice, auth, toggle, model, speed];
 		if (settings.provider === "cloud") choices.push(project);
 		choices.push(preview, "Close");
-		const choice = await ui.select("Pi Discuss settings", choices);
+		const choice = await ui.select("Pi Voice Discuss settings", choices);
 		if (!choice || choice === "Close") return;
 		try {
 			if (choice === toggle) {
@@ -166,7 +166,7 @@ export async function showSettings(ui: UI, actions: PaneActions) {
 			}
 			if (next) await actions.save(next);
 		} catch (error) {
-			ui.notify(error instanceof Error ? error.message : "Could not update Pi Discuss settings.", "warning");
+			ui.notify(error instanceof Error ? error.message : "Could not update Pi Voice Discuss settings.", "warning");
 		}
 	}
 }

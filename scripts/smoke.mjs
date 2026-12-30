@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
-const tmp = mkdtempSync(join(tmpdir(), "pi-discuss-smoke-"));
+const tmp = mkdtempSync(join(tmpdir(), "pi-voice-discuss-smoke-"));
 const run = (entry, args, cwd, input) => {
-  const result = spawnSync(process.execPath, [entry, ...args], { cwd, input, encoding: "utf8", timeout: 30000 });
+  const result = spawnSync(process.execPath, [entry, ...args], { cwd, input, encoding: "utf8", timeout: args[0] === "install" ? 120000 : 30000 });
   if (result.error) throw result.error;
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.trim();
@@ -17,7 +17,7 @@ assert(npm, "Use npm run smoke");
 try {
   const [pack] = JSON.parse(run(npm, ["pack", "--json", "--pack-destination", tmp], root));
   writeFileSync(join(tmp, "package.json"), '{"private":true}');
-  run(npm, ["install", "--omit=peer", "--no-audit", "--no-fund", join(tmp, pack.filename)], tmp);
+  run(npm, ["install", "--prefer-offline", "--omit=peer", "--no-audit", "--no-fund", join(tmp, pack.filename)], tmp);
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   const installed = join(tmp, "node_modules", ...pkg.name.split("/"));
   for (const file of ["index.ts", "chunker.ts", "settings.ts", "speech.ts", "pane.ts", "player.ts", "play.ps1", "live.ts", "discussion.ts", "discussion.html", "audio-macos.swift", "audio-macos.ts", "overlay.ts"]) {

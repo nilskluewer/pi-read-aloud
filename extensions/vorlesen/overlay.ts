@@ -267,7 +267,7 @@ export async function runOverlayDiscussion(
 					const elapsed = startedAt ? formatDuration(Math.floor((Date.now() - startedAt) / 1000)) : "0:00";
 					const metaPlain = ` ${elapsed} · ~$${usd.toFixed(3)} `;
 					const metaLen = Array.from(metaPlain).length;
-					const titleFit = fitPlain(` Pi Discuss · ${"project" in profile ? "Cloud" : "Developer API"} · ${liveModel(profile)} `, Math.max(1, boxWidth - 3 - metaLen));
+					const titleFit = fitPlain(` Pi Voice Discuss · ${"project" in profile ? "Cloud" : "Developer API"} · ${liveModel(profile)} `, Math.max(1, boxWidth - 3 - metaLen));
 					const ruleLen = Math.max(0, boxWidth - 3 - Array.from(titleFit).length - metaLen);
 					const topLine = border("╭─")
 						+ theme.fg("accent", titleFit)

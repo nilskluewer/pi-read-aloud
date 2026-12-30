@@ -72,6 +72,15 @@ test("Developer Live uses an API key only on the upstream handshake and sends re
   assert(!JSON.stringify(h.events).includes("fake-key"));
 });
 
+test("Developer Live 1 reports setup errors once without exposing the API key", async (t) => {
+  const h = await liveHarness(t, apiProfile);
+  await t.waitFor(() => assert.equal(h.received[0]?.setup.model, "models/gemini-live-1"));
+  const closed = once(h.socket, "close");
+  h.push({ error: { message: "Invalid fake-key" } });
+  await closed;
+  assert.deepEqual(h.events, [["closed", "Gemini Live: Invalid [key removed]"]]);
+});
+
 test("missing Developer API credentials never fall back to Cloud", async () => {
   await assert.rejects(connectLive(apiProfile, "Hi", {}, {
     getKey: async () => { throw new Error("Missing API key"); },

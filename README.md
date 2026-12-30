@@ -1,16 +1,16 @@
-# Pi Discuss
+# Pi Voice Discuss
 
-[![npm version](https://img.shields.io/npm/v/@nilskluewer/pi-discuss?style=for-the-badge)](https://www.npmjs.com/package/@nilskluewer/pi-discuss)
+[![npm version](https://img.shields.io/npm/v/@nilskluewer/pi-voice-discuss?style=for-the-badge)](https://www.npmjs.com/package/@nilskluewer/pi-voice-discuss)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
 
 Talk through a [Pi](https://pi.dev) reply with Gemini Live. Run `/discuss` to hear a short summary, ask questions and decide what to change. **End & send** puts the conversation transcript into your current Pi session as a user message. **Discard** leaves it out.
 
-Pi Discuss was previously **Pi Read Aloud**. It still reads replies aloud, now sentence by sentence while Pi is writing.
+Pi Voice Discuss was previously **Pi Read Aloud**. It still reads replies aloud, now sentence by sentence while Pi is writing.
 
 ## Install
 
 ```sh
-pi install npm:@nilskluewer/pi-discuss
+pi install npm:@nilskluewer/pi-voice-discuss
 ```
 
 **Upgrading from Pi Read Aloud?** First run `pi remove npm:@nilskluewer/pi-read-aloud` if you installed the old npm package. If you installed from GitHub, update that checkout instead of installing a second copy. Move any standalone `vorlesen` extension out of Pi's extensions directory. Your existing `~/.pi/agent/pi-read-aloud.json` and `vorlesen.key` still work.
@@ -33,7 +33,7 @@ Requires Node.js 22.19+ and Pi with `agent_settled` support. On Windows, discuss
 
 For Google Cloud, choose Application Default Credentials (for example, `gcloud auth application-default login`), service account impersonation via ADC, or an absolute path to a service account JSON key file. The `eu` and `us` options use their respective multi-region endpoints.
 
-Settings store credential references, not key contents. Each provider keeps its own profile. The extension never switches providers automatically on authentication, quota or model errors. Availability and charges depend on your project and tier. The running estimate uses uncached list prices, not your actual bill.
+Settings are saved to `~/.pi/agent/pi-voice-discuss.json`. Pi reads the legacy `pi-read-aloud.json` if the new file is absent. Both store credential references, not key contents. Each provider keeps its own profile. The extension never switches providers automatically on authentication, quota or model errors. Availability and charges depend on your project and tier. The running estimate uses uncached list prices, not your actual bill.
 
 ### What gets shared
 

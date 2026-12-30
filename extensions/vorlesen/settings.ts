@@ -4,7 +4,8 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 
 export const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-export const configPath = join(agentDir, "pi-read-aloud.json");
+export const configPath = join(agentDir, "pi-voice-discuss.json");
+const legacyConfigPath = join(agentDir, "pi-read-aloud.json");
 export const keyPath = join(agentDir, "vorlesen.key");
 export const models = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"] as const;
 export const apiLiveModels = ["gemini-live-1", "gemini-4-live", "gemini-3.8-live"] as const;
@@ -94,8 +95,10 @@ export async function loadSettings(path = configPath): Promise<Settings | undefi
 	try {
 		return parseSettings(JSON.parse(await readFile(path, "utf8")));
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw new Error(`Could not read ${path}. Fix or move the file before setting up Pi Discuss.`);
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			return path === configPath ? loadSettings(legacyConfigPath) : undefined;
+		}
+		throw new Error(`Could not read ${path}. Fix or move the file before setting up Pi Voice Discuss.`);
 	}
 }
 

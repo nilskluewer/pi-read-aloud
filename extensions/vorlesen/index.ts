@@ -10,7 +10,7 @@ import { readApiKey, synthesize, synthesizeCloud } from "./speech.ts";
 
 export { speechText };
 
-const sample = "Hello, this is a preview of Pi Discuss. This is how the selected voice sounds.";
+const sample = "Hello, this is a preview of Pi Voice Discuss. This is how the selected voice sounds.";
 const maxConcurrentTts = 2;
 
 export interface VorlesenDeps {
@@ -251,7 +251,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 	}
 
 	const command = {
-		description: "Open Pi Discuss settings, or use /read-aloud toggle",
+		description: "Open Pi Voice Discuss settings, or use /read-aloud toggle",
 		handler: async (args: string, ctx: ExtensionContext) => {
 			try {
 				if (!loaded) {
@@ -320,7 +320,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 					return;
 				}
 				if (argument) throw new Error("Use /read-aloud for settings or /read-aloud toggle.");
-				if (!ctx.hasUI) throw new Error("Pi Discuss settings require the interactive Pi UI.");
+				if (!ctx.hasUI) throw new Error("Pi Voice Discuss settings require the interactive Pi UI.");
 				await showSettings(ctx.ui, {
 					load: () => settings,
 					save,

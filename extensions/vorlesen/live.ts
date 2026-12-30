@@ -289,6 +289,7 @@ export interface LiveConnection {
 }
 
 interface ServerMessage {
+	error?: { status?: string; message?: string };
 	setupComplete?: object;
 	serverContent?: {
 		modelTurn?: { parts?: Array<{ inlineData?: { data?: string } }> };
@@ -339,6 +340,11 @@ export async function connectLive(profile: LiveProfile, material: DiscussionMate
 	socket.on("message", data => {
 		if (closed) return;
 		const message = JSON.parse(data.toString()) as ServerMessage;
+		if (message.error) {
+			end(`Gemini Live: ${message.error.message || message.error.status || "Request failed."}`);
+			socket.close();
+			return;
+		}
 		if (message.setupComplete) {
 			ready = true;
 			handlers.ready();
