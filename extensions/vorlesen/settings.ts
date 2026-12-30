@@ -10,10 +10,48 @@ export const models = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"] as c
 export const apiLiveModels = ["gemini-live-1", "gemini-4-live", "gemini-3.8-live"] as const;
 export const cloudLiveModel = "gemini-3.8-live";
 export const voices = ["Sulafat", "Kore", "Charon", "Aoede", "Puck", "Zephyr"] as const;
+export const livePresets = {
+	Achernar: "Soft",
+	Achird: "Friendly",
+	Algenib: "Gravelly",
+	Algieba: "Smooth",
+	Alnilam: "Firm",
+	Aoede: "Breezy",
+	Autonoe: "Bright",
+	Callirrhoe: "Easy-going",
+	Charon: "Informative",
+	Despina: "Smooth",
+	Enceladus: "Breathy",
+	Erinome: "Clear",
+	Fenrir: "Excitable",
+	Gacrux: "Mature",
+	Iapetus: "Clear",
+	Kore: "Firm",
+	Laomedeia: "Upbeat",
+	Leda: "Youthful",
+	Orus: "Firm",
+	Puck: "Upbeat",
+	Pulcherrima: "Forward",
+	Rasalgethi: "Informative",
+	Sadachbia: "Lively",
+	Sadaltager: "Knowledgeable",
+	Schedar: "Even",
+	Sulafat: "Warm",
+	Umbriel: "Easy-going",
+	Vindemiatrix: "Gentle",
+	Zephyr: "Bright",
+	Zubenelgenubi: "Casual",
+} as const;
+
 export const locations = ["eu", "us", "global"] as const;
 export type CloudLocation = (typeof locations)[number];
 export type Provider = "api" | "cloud";
-type VoiceSettings = { model: (typeof models)[number]; voice: (typeof voices)[number] };
+type LiveModel = (typeof apiLiveModels)[number];
+type VoiceSettings = {
+	model: (typeof models)[number];
+	voice: (typeof voices)[number];
+	liveVoices?: Partial<Record<LiveModel, string>>;
+};
 export type ApiProfile = VoiceSettings & { auth: "shared" | "env" | "file"; liveModel?: (typeof apiLiveModels)[number] };
 export type CloudAuth = { method: "adc" } | { method: "impersonation"; email: string } | { method: "service-account"; path: string };
 export type CloudProfile = VoiceSettings & { auth: CloudAuth; project: string; location: CloudLocation };
@@ -21,6 +59,14 @@ export type LiveProfile = ApiProfile | CloudProfile;
 
 export function liveModel(profile: LiveProfile) {
 	return "project" in profile ? cloudLiveModel : profile.liveModel ?? apiLiveModels[0];
+}
+
+export function liveVoice(profile: LiveProfile) {
+	return profile.liveVoices?.[liveModel(profile)] ?? profile.voice;
+}
+
+export function validVoiceId(value: unknown): value is string {
+	return typeof value === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(value);
 }
 
 export type Settings = { version: 1; provider: Provider; speed: number; api?: ApiProfile; cloud?: CloudProfile };
@@ -57,7 +103,19 @@ function option<const T extends readonly string[]>(value: unknown, values: T): T
 }
 
 function voiceSettings(profile: Record<string, unknown>): VoiceSettings {
-	return { model: option(profile.model, models), voice: option(profile.voice, voices) };
+	const result: VoiceSettings = { model: option(profile.model, models), voice: option(profile.voice, voices) };
+	if (profile.liveVoices !== undefined) {
+		const saved = object(profile.liveVoices);
+		result.liveVoices = {};
+		for (const [key, voice] of Object.entries(saved)) {
+			const model = option(key, apiLiveModels);
+			if (!validVoiceId(voice) || (model === cloudLiveModel && !Object.hasOwn(livePresets, voice))) {
+				throw new Error("Unsupported Live voice.");
+			}
+			result.liveVoices[model] = voice;
+		}
+	}
+	return result;
 }
 
 export function parseSettings(value: unknown): Settings {

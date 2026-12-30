@@ -234,14 +234,19 @@ test("showSettings configures a provider, preserves the other on switch, and con
     "eu",
     "Application Default Credentials (ADC)",
     // Settings pane: switch to the shared Developer API profile
-    "Switch provider: Google Cloud → Gemini Developer API",
+    "Provider & authentication · Switch provider: Google Cloud",
     "Gemini Developer API",
     "Shared Gemini key (GEMINI_API_KEY or Pi login)",
-    "Discussion model: gemini-live-1",
+    "Voice discussion · Discussion model: gemini-live-1",
     "gemini-4-live",
+    "Voice discussion · Discussion voice: Sulafat",
+    "Standard presets",
+    "Achernar · Soft",
+    "Read aloud · Read-aloud voice: Sulafat",
+    "Puck",
     // Settings pane: preview (confirm false -> stays open), then preview (confirm true)
-    "Play a fixed voice sample",
-    "Play a fixed voice sample",
+    "Read aloud · Preview voice",
+    "Read aloud · Preview voice",
   ];
   const inputs = ["example-project"];
   const confirms = [false, true];
@@ -268,6 +273,9 @@ test("showSettings configures a provider, preserves the other on switch, and con
   assert.equal(current?.api?.auth, "shared");
   assert.equal(parseSettings(current).api.auth, "shared");
   assert.equal(current.api.liveModel, "gemini-4-live");
+  assert.equal(current.api.voice, "Puck");
+  assert.equal(parseSettings(current).api.liveVoices["gemini-4-live"], "Achernar");
+  assert.equal(parseSettings(current).api.liveVoices["gemini-live-1"], "Sulafat");
   assert.equal(current.api.model, "gemini-3.8-flash-lite-tts");
   assert.equal(current?.cloud?.project, "example-project");
   assert.equal(current?.cloud?.location, "eu");
@@ -513,6 +521,23 @@ function createHarness({ branch = [], idle = true, settings = { version: 1, prov
     },
   };
 }
+
+test("changing only the Live model or voice keeps read-aloud enabled", async () => {
+  const h = createHarness();
+  await h.runCommand("read-aloud", "toggle");
+  const choices = [
+    "Voice discussion · Discussion model: gemini-live-1", "gemini-4-live",
+    "Voice discussion · Discussion voice: Sulafat", "Standard presets", "Achernar · Soft", "Close",
+  ];
+  h.ctx.ui.select = async (_, options) => {
+    const choice = choices.shift();
+    assert(options.includes(choice));
+    return choice;
+  };
+  await h.runCommand("discuss-settings");
+  assert.equal(choices.length, 0);
+  assert.match(h.statuses.at(-1).text, /Read Aloud:/);
+});
 
 test("activating /vorlesen toggle while idle immediately reads the last finished assistant reply", async () => {
   const h = createHarness({

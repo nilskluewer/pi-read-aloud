@@ -73,6 +73,11 @@ function assistantMarkdown(message: { content: Array<{ type: string; text?: stri
 	return message.content.flatMap(part => part.type === "text" && typeof part.text === "string" ? [part.text] : []).join("\n\n");
 }
 
+function readAloudProfile(settings: Settings) {
+	const profile = settings[settings.provider]!;
+	return JSON.stringify(profile, (key, value) => key === "liveModel" || key === "liveVoices" ? undefined : value);
+}
+
 function isIdle(ctx: ExtensionContext) {
 	return typeof ctx.isIdle === "function" ? ctx.isIdle() : true;
 }
@@ -287,18 +292,20 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 					ctx.ui.notify(`Read Aloud is on. Reply text will be sent to ${providerLabel(settings)}.`, "info");
 				};
 				const save = async (next: Settings) => {
-					const changedRoute = !settings || settings.provider !== next.provider
+					const profileChanged = !settings || settings.provider !== next.provider
 						|| JSON.stringify(settings[settings.provider]) !== JSON.stringify(next[next.provider]);
-					if (changedRoute && (discussion || overlayActive)) {
+					if (profileChanged && (discussion || overlayActive)) {
 						throw new Error("End or discard the current discussion before changing the voice profile.");
 					}
+					const speechChanged = !settings || settings.provider !== next.provider
+						|| readAloudProfile(settings) !== readAloudProfile(next);
 					await deps.saveSettings(next);
 					settings = next;
-					if (changedRoute && enabled) {
+					if (speechChanged && enabled) {
 						stop(ctx);
 						ctx.ui.notify("Read Aloud is off after the provider or profile change. Turn it back on when ready.", "info");
 					} else {
-						if (changedRoute) {
+						if (speechChanged) {
 							cancelStream();
 							active?.abort();
 						}
@@ -327,7 +334,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 					enabled: () => enabled,
 					toggle,
 					preview: target => queueSpeech(ctx, target, sample, true),
-				});
+				}, ctx.mode === "tui");
 			} catch (error) {
 				ctx.ui.notify(error instanceof Error ? error.message : "Read Aloud failed.", "warning");
 			}
@@ -338,6 +345,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 
 	let overlayActive = false;
 	async function startVoiceDiscussion(ctx: ExtensionContext, forceBrowser = false) {
+		if (overlayActive) return;
 		try {
 			if (!loaded) {
 				settings = await deps.loadSettings();
@@ -346,24 +354,29 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 			if (!settings) return await command.handler("", ctx);
 			const profile = settings[settings.provider]!;
 			const material = buildDiscussionContext(ctx.sessionManager.getBranch());
-			if (!material) throw new Error("There is no reply to discuss yet.");
+			if (!material) throw new Error("There is no reply to discuss yet. Wait for Pi to finish a reply.");
+			if (!isIdle(ctx)) ctx.ui.notify("Discussing the last completed reply. New Pi replies won’t be added to this discussion.", "info");
 			discussion?.close();
 			cancelStream();
 			active?.abort();
 
+			let queued = false;
+			const send = (transcript: string) => {
+				queued = !isIdle(ctx);
+				pi.sendUserMessage(`[Voice discussion]\n${transcript}`, queued ? { deliverAs: "followUp" } : undefined);
+			};
+			const report = (seconds: number, usd: number, sent: boolean, error?: string) => {
+				if (!seconds && !error && !sent) return;
+				const suffix = !sent ? "" : queued ? " Transcript queued as a follow-up." : " Transcript sent.";
+				ctx.ui.notify(`Discussion ended after ${seconds} s, about $${usd.toFixed(3)}.${suffix}${error ? ` ${error}` : ""}`, error ? "warning" : "info");
+			};
+
 			if (!forceBrowser && ctx.hasUI && typeof ctx.ui.custom === "function" && deps.supportsNativeOverlay()) {
-				if (overlayActive) return;
 				overlayActive = true;
 				try {
 					const result = await deps.runOverlayDiscussion(ctx, { profile, reply: material });
-					const sent = Boolean(result.transcript);
-					if (result.transcript) {
-						pi.sendUserMessage(`[Voice discussion]\n${result.transcript}`, isIdle(ctx) ? undefined : { deliverAs: "followUp" });
-					}
-					if (result.seconds > 0 || result.error) {
-						const suffix = sent ? " Transcript sent." : "";
-						ctx.ui.notify(`Discussion ended after ${result.seconds} s, about $${result.usd.toFixed(3)}.${suffix}${result.error ? ` ${result.error}` : ""}`, result.error ? "warning" : "info");
-					}
+					if (result.transcript) send(result.transcript);
+					report(result.seconds, result.usd, Boolean(result.transcript), result.error);
 				} finally {
 					overlayActive = false;
 				}
@@ -373,13 +386,10 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 			const current = await deps.startDiscussion({
 				profile,
 				reply: material,
-				send: transcript => pi.sendUserMessage(`[Voice discussion]\n${transcript}`, isIdle(ctx) ? undefined : { deliverAs: "followUp" }),
+				send,
 				ended: ({ seconds, usd, sent, error }) => {
 					if (discussion === current) discussion = undefined;
-					if (seconds > 0 || error) {
-						const suffix = sent ? " Transcript sent." : "";
-						ctx.ui.notify(`Discussion ended after ${seconds} s, about $${usd.toFixed(3)}.${suffix}${error ? ` ${error}` : ""}`, error ? "warning" : "info");
-					}
+					report(seconds, usd, sent, error);
 				},
 			});
 			discussion = current;
@@ -479,7 +489,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 			session?.pipeline?.abort();
 			return;
 		}
-		if (!discussion && (overlayActive || !enabled || !settings)) return;
+		if (discussion || overlayActive || !enabled || !settings) return;
 		const entry = lastAssistant(ctx);
 		if (!entry || entry.type !== "message" || entry.id === previousAnswerId
 			|| entry.message.role !== "assistant" || entry.message.stopReason !== "stop") return;
@@ -487,8 +497,7 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 		if (session && !session.discarded && session.completed) return;
 		const markdown = assistantMarkdown(entry.message);
 		if (!markdown.trim()) return;
-		if (discussion) discussion.agentReplied(markdown);
-		else if (settings) queueSpeech(ctx, settings, markdown);
+		queueSpeech(ctx, settings, markdown);
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {

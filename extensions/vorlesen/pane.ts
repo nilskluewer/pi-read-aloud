@@ -1,7 +1,9 @@
+import type { Setting } from "./menu.ts";
+import { chooseLiveVoice } from "./voices.ts";
 import { checkDeveloperKey } from "./speech.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-	apiLiveModels, credentialPath, liveModel, locations, models, projectId, serviceAccountEmail, voices,
+	apiLiveModels, cloudLiveModel, credentialPath, liveModel, liveVoice, locations, models, projectId, serviceAccountEmail, voices,
 	type ApiProfile, type CloudAuth, type CloudProfile, type Provider, type Settings,
 } from "./settings.ts";
 
@@ -87,44 +89,68 @@ interface PaneActions {
 	preview(settings: Settings): void;
 }
 
-export async function showSettings(ui: UI, actions: PaneActions) {
+function settingsRows(settings: Settings, enabled: boolean): Setting[] {
+	const profile = settings[settings.provider]!;
+	const cloud = settings.provider === "cloud";
+	const connection = "Provider & authentication";
+	const live = "Voice discussion";
+	const tts = "Read aloud";
+	return [
+		{ group: connection, id: "provider", label: "Switch provider", state: cloud ? cloudName : apiName,
+			description: `Switch to ${cloud ? apiName : cloudName}` },
+		{ group: connection, id: "auth", label: "Authentication", state: cloud
+			? authNames[settings.cloud!.auth.method] : settings.api!.auth === "shared" ? "Shared Gemini key" : apiAuthNames[settings.api!.auth],
+			description: cloud ? "Choose how to authenticate with Google Cloud." : "Use GEMINI_API_KEY or a saved key from /login → Google." },
+		cloud
+			? { group: connection, id: "project", label: "Project & location", state: `${settings.cloud!.project} (${settings.cloud!.location})`,
+				description: "Choose the billing project and Google Cloud location." }
+			: { group: connection, id: "validate", label: "Check Gemini API key", description: "Check model access without sending audio" },
+		{ group: live, id: "live", label: "Discussion model", state: liveModel(profile), description: cloud ? "Google Cloud uses Gemini 3.8 Live." : "Choose a Gemini Live model for /discuss." },
+		{ group: live, id: "liveVoice", label: "Discussion voice", state: liveVoice(profile), description: liveModel(profile) === cloudLiveModel
+			? "Choose from 30 standard voices. Saved per Live model." : "Choose a preset or browse voices by accent. Saved per Live model." },
+		{ group: tts, id: "toggle", label: "Read replies aloud", state: enabled ? "On" : "Off", description: "Turn automatic reading on or off for this session." },
+		{ group: tts, id: "model", label: "Read-aloud model", state: profile.model, description: "Choose the text-to-speech model for Pi replies." },
+		{ group: tts, id: "voice", label: "Read-aloud voice", state: profile.voice, description: "Choose a voice for Pi replies, independent of discussions." },
+		{ group: tts, id: "speed", label: "Speed", state: `${settings.speed}×`, description: "Set read-aloud playback speed from 0.75× to 2.5×." },
+		{ group: tts, id: "preview", label: "Preview voice", description: "Play a fixed read-aloud sample. Uses provider quota." },
+	];
+}
+
+async function pickRow(ui: UI, rows: Setting[], tui: boolean, focus?: string) {
+	const title = "Pi Voice Discuss settings";
+	if (tui) {
+		const { pickSetting } = await import("./menu.ts");
+		return pickSetting(ui, title, rows, focus);
+	}
+	const options = rows.map(row => `${row.group} · ${row.label}${row.state ? ": " + row.state : ""}`);
+	const choice = await ui.select(title, [...options, "Close"]);
+	return choice ? rows[options.indexOf(choice)]?.id : undefined;
+}
+
+export async function showSettings(ui: UI, actions: PaneActions, tui = false) {
 	if (!actions.load()) {
 		const initial = await configure(ui);
 		if (!initial) return;
 		await actions.save(initial);
 	}
+	let focus: string | undefined;
 	for (;;) {
 		const settings = actions.load()!;
 		const profile = settings[settings.provider]!;
-		const provider = settings.provider === "cloud"
-			? `Switch provider: ${cloudName} → ${apiName}`
-			: `Switch provider: ${apiName} → ${cloudName}`;
-		const auth = `Authentication: ${settings.provider === "cloud" ? authNames[settings.cloud!.auth.method]
-			: apiAuthNames[settings.api!.auth]}`;
-		const live = `Discussion model: ${liveModel(profile)}`;
-		const model = `Read-aloud model: ${profile.model}`;
-		const voice = `Voice: ${profile.voice}`;
-		const speed = `Speed: ${settings.speed}×`;
-		const toggle = actions.enabled() ? "Turn read-aloud off" : "Turn read-aloud on for this session";
-		const project = "Change Google Cloud project or location";
-		const validate = "Check Gemini API key";
-		const preview = "Play a fixed voice sample";
-		const choices = [provider, live, voice, auth, toggle, model, speed];
-		choices.push(settings.provider === "cloud" ? project : validate);
-		choices.push(preview, "Close");
-		const choice = await ui.select(`Pi Voice Discuss settings · ${providerLabel(settings)}`, choices);
-		if (!choice || choice === "Close") return;
+		const choice = await pickRow(ui, settingsRows(settings, actions.enabled()), tui, focus);
+		if (!choice) return;
+		focus = choice;
 		try {
-			if (choice === toggle) {
+			if (choice === "toggle") {
 				await actions.toggle();
 				return;
 			}
-			if (choice === validate && settings.provider === "api") {
+			if (choice === "validate" && settings.provider === "api") {
 				await checkDeveloperKey(settings.api!.auth);
 				ui.notify("Gemini model catalog is accessible. No audio or chat context was sent.", "info");
 				continue;
 			}
-			if (choice === preview) {
+			if (choice === "preview") {
 				if (await ui.confirm("Play voice sample?", `Sends a fixed sample to ${providerLabel(settings)}. This uses quota and may incur charges.`)) {
 					actions.preview(settings);
 					return;
@@ -132,8 +158,8 @@ export async function showSettings(ui: UI, actions: PaneActions) {
 				continue;
 			}
 			let next: Settings | undefined;
-			if (choice === provider) next = await configure(ui, settings);
-			if (choice === live) {
+			if (choice === "provider") next = await configure(ui, settings);
+			if (choice === "live") {
 				if (settings.provider === "cloud") {
 					ui.notify(`Google Cloud uses ${liveModel(profile)}. For other Live models, choose Gemini Developer API.`, "info");
 					continue;
@@ -141,28 +167,33 @@ export async function showSettings(ui: UI, actions: PaneActions) {
 				const value = await select(ui, "Gemini Live discussion model", apiLiveModels, liveModel(settings.api!));
 				if (value) next = { ...settings, api: { ...settings.api!, liveModel: value } };
 			}
-			if (choice === model || choice === voice) {
-				const edited = { model: profile.model, voice: profile.voice };
-				if (choice === model) {
-					const value = await select(ui, "Gemini TTS model", models, edited.model);
-					if (!value) continue;
-					edited.model = value;
-				} else {
-					const value = await select(ui, "Gemini voice", voices, edited.voice);
-					if (!value) continue;
-					edited.voice = value;
+			if (choice === "liveVoice") {
+				const value = await chooseLiveVoice(ui, profile);
+				if (value) {
+					const liveVoices = { ...profile.liveVoices, [liveModel(profile)]: value };
+					next = { ...settings, [settings.provider]: { ...profile, liveVoices } };
 				}
-				next = settings.provider === "cloud" ? { ...settings, cloud: { ...settings.cloud!, ...edited } }
-					: { ...settings, api: { ...settings.api!, ...edited } };
 			}
-			if (choice === speed) {
+			if (choice === "model") {
+				const model = await select(ui, "Gemini TTS model", models, profile.model);
+				if (model) next = { ...settings, [settings.provider]: { ...profile, model } };
+			}
+			if (choice === "voice") {
+				const voice = await select(ui, "Read-aloud voice", voices, profile.voice);
+				if (!voice || voice === profile.voice) continue;
+				// Legacy profiles share a voice. Keep their Live defaults independent of TTS edits.
+				const modelsToKeep = "project" in profile ? [cloudLiveModel] : apiLiveModels;
+				const liveVoices = { ...Object.fromEntries(modelsToKeep.map(model => [model, profile.voice])), ...profile.liveVoices };
+				next = { ...settings, [settings.provider]: { ...profile, voice, liveVoices } };
+			}
+			if (choice === "speed") {
 				const input = await ui.input("Playback speed (0.75 to 2.5)", String(settings.speed));
 				if (input === undefined || !input.trim()) continue;
 				const value = Number(input.trim().replace(",", "."));
 				if (!Number.isFinite(value) || value < 0.75 || value > 2.5) throw new Error("Playback speed must be from 0.75 to 2.5.");
 				next = { ...settings, speed: value };
 			}
-			if (choice === auth) {
+			if (choice === "auth") {
 				if (settings.provider === "cloud") {
 					const value = await chooseCloudAuth(ui, settings.cloud!.auth);
 					if (value) next = { ...settings, cloud: { ...settings.cloud!, auth: value } };
@@ -171,7 +202,7 @@ export async function showSettings(ui: UI, actions: PaneActions) {
 					if (value) next = { ...settings, api: { ...settings.api!, auth: value } };
 				}
 			}
-			if (choice === project) {
+			if (choice === "project") {
 				const value = await chooseCloudProject(ui, settings.cloud);
 				if (value) next = { ...settings, cloud: { ...settings.cloud!, ...value } };
 			}

@@ -37,13 +37,13 @@
 <footer>
 	<button id="button">Start</button>
 	<button id="cancel" class="secondary" hidden>Discard</button>
-	<span id="status">Uses your microphone. Audio and recent Pi context go to {{provider}}. Full transcript is sent to Pi when you end.</span>
+	<span id="status">Uses your microphone. Audio and recent Pi context go to {{provider}}. Only End &amp; send shares the transcript with Pi.</span>
 	<div id="level" aria-hidden="true"><i></i></div>
 </footer>
 <script>
 const $ = id => document.getElementById(id);
 const log = $("log"), button = $("button"), cancel = $("cancel"), status = $("status"), bar = $("level").firstChild, micSelect = $("mic"), headphones = $("headphones");
-const labels = { user: "user", model: "assistant", agent: "Pi" };
+const labels = { user: "user", model: "assistant" };
 const worklet = `
 registerProcessor("mic", class extends AudioWorkletProcessor {
 	constructor() { super(); this.out = new Int16Array(1600); this.n = 0; this.sum = 0; this.count = 0; this.phase = 0; }
@@ -314,7 +314,6 @@ async function start() {
 		if (event.type === "interrupted") playerNode.port.postMessage("clear");
 		if (event.type === "turnComplete") playerNode.port.postMessage("flush");
 		if (event.type === "transcript") line(event.role, event.text, true);
-		if (event.type === "agent") line("agent", "Finished. The new reply is part of the discussion.");
 		if (event.type === "cost") { usd = event.usd; meta(); }
 		if (event.type === "ended") end(event.error, event.sent);
 	};

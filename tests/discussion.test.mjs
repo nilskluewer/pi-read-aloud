@@ -6,6 +6,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocket, WebSocketServer } from "ws";
 import { encodeFrame, FrameDecoder, InFrame, OutFrame, parseReadyPayload, pcmRmsLevel } from "../extensions/vorlesen/audio-macos.ts";
 import { formatTranscript, startDiscussion } from "../extensions/vorlesen/discussion.ts";
+import { parseSettings } from "../extensions/vorlesen/settings.ts";
+import { loadVoiceLibrary } from "../extensions/vorlesen/voices.ts";
 import vorlesen from "../extensions/vorlesen/index.ts";
 import { buildDiscussionContext, connectLive, liveEndpoint, liveSetup, middleTruncate, redactSecrets, usageCost, wrapMaterial } from "../extensions/vorlesen/live.ts";
 import { runOverlayDiscussion, waveMeter, wrapPlain } from "../extensions/vorlesen/overlay.ts";
@@ -45,6 +47,44 @@ test("live setup uses the EU profile, keeps the reply in the system instruction,
   assert.equal("tools" in setup, false);
 });
 
+test("Live voice selection is isolated by model, provider and read-aloud profile", () => {
+  const raw = { version: 1, speed: 1, provider: "api", api: { ...apiProfile, liveVoices: {
+    "gemini-live-1": "de-de-advisor-1", "gemini-4-live": "Puck", "gemini-3.8-live": "Achernar",
+  } }, cloud: { ...profile, liveVoices: { "gemini-3.8-live": "Charon" } } };
+  const { api, cloud } = parseSettings(raw);
+  const voice = p => liveSetup(p, "Hi").setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName;
+  assert.equal(voice(api), "de-de-advisor-1");
+  assert.equal(voice({ ...api, liveModel: "gemini-4-live" }), "Puck");
+  assert.equal(voice({ ...api, liveModel: "gemini-3.8-live" }), "Achernar");
+  assert.equal(voice(cloud), "Charon");
+  assert.equal(api.voice, "Kore");
+  raw.api.liveVoices["gemini-3.8-live"] = "de-de-advisor-1";
+  assert.throws(() => parseSettings(raw), /Unsupported Live voice/);
+});
+
+test("the Developer voice library follows pages and groups only valid IDs by locale", async () => {
+  const groups = await loadVoiceLibrary("test-key", async (url, options) => {
+    assert.equal(options.headers["x-goog-api-key"], "test-key");
+    assert.equal(options.redirect, "error");
+    assert(!url.includes("test-key"));
+    assert.equal(new URL(url).searchParams.get("type"), "prebuilt");
+    return Response.json(new URL(url).searchParams.get("page_token") === "next" ? {
+      voices: [{ id: "de-de-advisor-2", language_code: "de-DE", display_name: "Advisor 2" }],
+    } : {
+      voices: [
+        { id: "de-de-advisor-1", language_code: "de-DE", display_name: "Advisor 1", gender: "female", pitch: "low" },
+        { id: "bad\nname", language_code: "en-US" },
+        { id: "es-419-test", language_code: "es-419", display_name: "Test" },
+      ], next_page_token: "next",
+    });
+  });
+  assert.equal(groups.size, 2);
+  assert.equal(groups.get("es-419")[0].id, "es-419-test");
+  assert.deepEqual(groups.get("de-DE").map(v => v.id), ["de-de-advisor-1", "de-de-advisor-2"]);
+  assert.match(groups.get("de-DE")[0].label, /Advisor 1 · female · low pitch/);
+  await assert.rejects(loadVoiceLibrary("test-key", async () => new Response(null, { status: 403 })), /HTTP 403/);
+});
+
 test("Developer Live uses an API key only on the upstream handshake and sends realtime text and PCM", async (t) => {
   assert.equal(liveEndpoint(apiProfile), "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent");
   assert.match(liveEndpoint(profile), /^wss:\/\/aiplatform\.eu\.rep\.googleapis\.com\//);
@@ -61,11 +101,9 @@ test("Developer Live uses an API key only on the upstream handshake and sends re
   h.push({ setupComplete: {} });
   await t.waitFor(() => assert.equal(h.received.length, 2));
   assert.equal(h.received[1].realtimeInput.text, "Start the discussion.");
-  h.live.sendText("New reply with fake-key");
   h.live.sendAudio(Buffer.from("pcm"));
-  await t.waitFor(() => assert.equal(h.received.length, 4));
-  assert.match(h.received[2].realtimeInput.text, /New reply/);
-  assert.equal(h.received[3].realtimeInput.audio.mimeType, "audio/pcm;rate=16000");
+  await t.waitFor(() => assert.equal(h.received.length, 3));
+  assert.equal(h.received[2].realtimeInput.audio.mimeType, "audio/pcm;rate=16000");
   assert(!JSON.stringify(h.received).includes("fake-key"));
   h.socket.close(1008, "invalid fake-key");
   await t.waitFor(() => assert(h.events.some(([name]) => name === "closed")));
@@ -121,7 +159,7 @@ test("buildDiscussionContext packs prior turns, compaction summary, tool hints a
     },
     { type: "message", message: { role: "toolResult", toolCallId: "tc2", isError: true, content: [{ type: "text", text: "RAW TOOL WALL OF TEXT" }] } },
     { type: "message", message: { role: "user", content: "Switch the shortcut to Ctrl+Shift+V." } },
-    { type: "message", message: { role: "assistant", content: [{ type: "text", text: "Switched to Ctrl+Shift+V." }] } },
+    { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Switched to Ctrl+Shift+V." }] } },
   ];
   const ctx = buildDiscussionContext(branch);
   assert.equal(ctx.latest, "Switched to Ctrl+Shift+V.");
@@ -146,7 +184,7 @@ test("buildDiscussionContext packs prior turns, compaction summary, tool hints a
   const tight = buildDiscussionContext([
     { type: "message", message: { role: "user", content: "Oldest turn: " + "word ".repeat(60) } },
     { type: "message", message: { role: "user", content: "Recent question about speakers." } },
-    { type: "message", message: { role: "assistant", content: [{ type: "text", text: "Latest reply." }] } },
+    { type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Latest reply." }] } },
   ], 180);
   assert.equal(tight.latest, "Latest reply.");
   assert(tight.history.includes("Recent question about speakers."));
@@ -199,13 +237,12 @@ test("formatTranscript formats verbatim turns as user/assistant lines", () => {
 });
 
 function fakeLive() {
-  const state = { audio: [], text: [], closed: 0 };
+  const state = { audio: [], closed: 0 };
   return { state, connect: async (_profile, reply, handlers) => {
     Object.assign(state, { reply, handlers });
     handlers.ready();
     return {
       sendAudio: (pcm) => state.audio.push(pcm.toString()),
-      sendText: (text) => state.text.push(text),
       close: () => { state.closed += 1; },
     };
   } };
@@ -286,13 +323,12 @@ test("the discussion page requires its key and origin, bridges one browser and s
   await refused(`ws://${url.host}/?key=wrong`, url.origin);
   assert.equal(state.reply, undefined, "Gemini Live must not connect before an authorized start");
 
-  discussion.agentReplied("Newer");
   const browser = new WebSocket(wsUrl, { origin: url.origin });
   const events = [];
   browser.on("message", (data, isBinary) => events.push(isBinary ? data.toString() : JSON.parse(data)));
   await once(browser, "open");
   await refused(wsUrl, url.origin);
-  assert.equal(state.reply, "Newer");
+  assert.equal(state.reply, "Old");
   browser.send(Buffer.from("mic"));
   await sleep(30);
   assert.deepEqual(state.audio, ["mic"]);
@@ -306,8 +342,6 @@ test("the discussion page requires its key and origin, bridges one browser and s
   state.handlers.transcript("user", "ship it now.");
   state.handlers.cost(0.01);
   state.handlers.cost(0.02);
-  discussion.agentReplied("Done");
-  assert.match(state.text[0], /<agent_reply>\nDone/);
   await sleep(30);
   assert.deepEqual(sent, [], "Transcript is sent only when the discussion ends");
 
@@ -318,7 +352,7 @@ test("the discussion page requires its key and origin, bridges one browser and s
   assert(events.includes("voice"));
   assert.deepEqual(
     events.filter((event) => event.type).map((event) => event.type),
-    ["ready", "transcript", "transcript", "turnComplete", "transcript", "transcript", "transcript", "cost", "cost", "agent", "ended"],
+    ["ready", "transcript", "transcript", "turnComplete", "transcript", "transcript", "transcript", "cost", "cost", "ended"],
   );
   assert.equal(events.find((event) => event.type === "ended").sent, true);
   assert.equal(state.closed, 1);
@@ -424,7 +458,6 @@ test("native Pi TUI overlay streams audio, renders within width bounds, toggles 
       liveHandlers = handlers;
       return {
         sendAudio: (pcm) => liveState.audio.push(pcm.toString()),
-        sendText: () => {},
         close: () => { liveState.closed += 1; },
       };
     },
@@ -491,11 +524,12 @@ test("/discuss uses the native Pi overlay on macOS and registers ctrl+shift+v sh
   const commands = new Map();
   const messages = [];
   const notices = [];
+  let idle = true;
   let overlayCalls = 0;
   let browserCalls = 0;
   const ctx = {
     hasUI: true,
-    isIdle: () => true,
+    isIdle: () => idle,
     sessionManager: { getBranch: () => [{ id: "a1", type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done." }] } }] },
     ui: { notify: (m) => notices.push(m), setStatus() {}, custom: async () => ({ seconds: 0, usd: 0 }) },
   };
@@ -515,7 +549,7 @@ test("/discuss uses the native Pi overlay on macOS and registers ctrl+shift+v sh
     },
     startDiscussion: async () => {
       browserCalls += 1;
-      return { url: "http://127.0.0.1:1/?key=k", agentReplied() {}, close() {} };
+      return { url: "http://127.0.0.1:1/?key=k", close() {} };
     },
     openUrl() {},
   });
@@ -526,6 +560,11 @@ test("/discuss uses the native Pi overlay on macOS and registers ctrl+shift+v sh
   assert.equal(browserCalls, 0);
   assert.deepEqual(messages, [["[Voice discussion]\nassistant: Good?\nuser: Yes.", undefined]]);
 
+  idle = false;
+  await shortcuts.get("ctrl+shift+v").handler(ctx);
+  assert.deepEqual(messages[1][1], { deliverAs: "followUp" });
+  assert.match(notices.at(-1), /queued as a follow-up/);
+
   await commands.get("discuss-browser").handler("", ctx);
   assert.equal(browserCalls, 1);
 });
@@ -533,7 +572,7 @@ test("/discuss uses the native Pi overlay on macOS and registers ctrl+shift+v sh
 function extension({ settings, idle = true, branch } = {}) {
   const commands = new Map();
   const handlers = new Map();
-  const state = { notices: [], messages: [], replies: [], closed: 0, synthesized: 0, opened: [] };
+  const state = { notices: [], messages: [], closed: 0, synthesized: 0, opened: [] };
   let entries = branch ?? [{ id: "a1", type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Built it." }] } }];
   const ctx = {
     hasUI: true,
@@ -553,7 +592,7 @@ function extension({ settings, idle = true, branch } = {}) {
     openUrl: (url) => state.opened.push(url),
     startDiscussion: async (options) => {
       state.options = options;
-      return { url: "http://127.0.0.1:1/?key=k", agentReplied: (text) => state.replies.push(text), close: () => { state.closed += 1; } };
+      return { url: "http://127.0.0.1:1/?key=k", close: () => { state.closed += 1; } };
     },
   });
   return { state, ctx, setBranch: (next) => { entries = next; }, run: (name, args = "") => commands.get(name).handler(args, ctx), emit: (name, event = {}) => handlers.get(name)(event, ctx) };
@@ -561,7 +600,7 @@ function extension({ settings, idle = true, branch } = {}) {
 
 const cloudSettings = { version: 1, provider: "cloud", speed: 1, cloud: profile };
 
-test("/discuss sends the verbatim transcript to the session and receives new replies instead of read-aloud", async () => {
+test("/discuss sends the verbatim transcript to the session and holds its original snapshot while Pi finishes", async () => {
   const h = extension({ settings: cloudSettings });
   await h.run("besprechen");
   assert.deepEqual(h.state.options.reply, { latest: "Built it.", turnCount: 1, chars: 9 });
@@ -572,7 +611,7 @@ test("/discuss sends the verbatim transcript to the session and receives new rep
   h.emit("agent_start");
   h.setBranch([{ id: "a2", type: "message", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Configurable now." }] } }]);
   h.emit("agent_settled", { aborted: false });
-  assert.deepEqual(h.state.replies, ["Configurable now."]);
+  assert.equal(h.state.options.reply.latest, "Built it.");
   assert.equal(h.state.synthesized, 0);
   await h.emit("session_shutdown");
   assert.equal(h.state.closed, 1);
@@ -581,16 +620,24 @@ test("/discuss sends the verbatim transcript to the session and receives new rep
 test("a profile switch cannot silently reroute a running discussion", async () => {
   const h = extension({ settings: { ...cloudSettings, api: apiProfile } });
   await h.run("discuss");
-  const choices = ["Switch provider: Google Cloud → Gemini Developer API", "Gemini Developer API", "Close"];
+  const choices = ["Provider & authentication · Switch provider: Google Cloud", "Gemini Developer API", "Close"];
   h.ctx.ui.select = async () => choices.shift();
   await h.run("discuss-settings");
   assert.match(h.state.notices.at(-1), /End or discard/);
   assert.equal(h.state.options.profile, profile);
 });
 
-test("/discuss queues messages while Pi works", async () => {
-  const h = extension({ settings: cloudSettings, idle: false });
+test("/discuss skips the in-progress turn and queues the transcript while Pi works", async () => {
+  const branch = [
+    { type: "message", message: { role: "assistant", stopReason: "stop", content: "Completed reply." } },
+    { type: "message", message: { role: "user", content: "Unfinished task" } },
+    { type: "message", message: { role: "assistant", stopReason: "toolUse", content: "Checking now." } },
+  ];
+  assert.equal(buildDiscussionContext(branch.slice(1)), undefined);
+  const h = extension({ settings: cloudSettings, idle: false, branch });
   await h.run("discuss");
+  assert.equal(h.state.options.reply.latest, "Completed reply.");
+  assert.equal(h.state.options.reply.history, undefined);
   h.state.options.send("user: Also test Windows.");
   assert.deepEqual(h.state.messages[0][1], { deliverAs: "followUp" });
 });

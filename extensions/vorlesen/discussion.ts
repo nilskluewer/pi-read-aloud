@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
-import { connectLive, wrapReply, type DiscussionMaterial, type LiveConnection } from "./live.ts";
+import { connectLive, type DiscussionMaterial, type LiveConnection } from "./live.ts";
 import { liveModel, type LiveProfile } from "./settings.ts";
 
 const maxDurationMs = 10 * 60_000;
@@ -32,7 +32,6 @@ export interface DiscussionOptions {
 
 export interface Discussion {
 	url: string;
-	agentReplied(markdown: string): void;
 	close(): void;
 }
 
@@ -57,7 +56,6 @@ export async function startDiscussion({ profile, reply, send, ended, connect = c
 	let live: LiveConnection | undefined;
 	let startedAt = 0;
 	let usd = 0;
-	let latestReply: DiscussionMaterial = reply;
 	let finished = false;
 	let limit: NodeJS.Timeout | undefined;
 	const turns: TranscriptTurn[] = [];
@@ -128,7 +126,7 @@ export async function startDiscussion({ profile, reply, send, ended, connect = c
 			});
 			client.on("error", () => {});
 			client.on("close", () => finish());
-			connect(profile, latestReply, {
+			connect(profile, reply, {
 				ready: () => emit({ type: "ready" }),
 				audio: pcm => { if (client.readyState === WebSocket.OPEN) client.send(pcm); },
 				turnComplete: () => emit({ type: "turnComplete" }),
@@ -157,11 +155,6 @@ export async function startDiscussion({ profile, reply, send, ended, connect = c
 
 	return {
 		url: `${origin}/?key=${key}`,
-		agentReplied: markdown => {
-			latestReply = markdown;
-			live?.sendText(`The coding agent finished. Its new reply:\n${wrapReply(markdown)}`);
-			emit({ type: "agent" });
-		},
 		close: () => finish(),
 	};
 }
