@@ -337,69 +337,82 @@ export default function vorlesen(pi: ExtensionAPI, overrides: Partial<VorlesenDe
 	pi.registerCommand("vorlesen", { ...command, description: "Vorlese-Einstellungen öffnen, oder /vorlesen toggle" });
 
 	let overlayActive = false;
-	const discuss = {
-		description: "Discuss the last reply by voice with Gemini Live, or use /discuss settings",
-		handler: async (args: string, ctx: ExtensionContext) => {
-			try {
-				if (!loaded) {
-					settings = await deps.loadSettings();
-					loaded = true;
-				}
-				const mode = args.trim().toLowerCase();
-				if (mode && mode !== "browser" && mode !== "settings") throw new Error("Use /discuss, /discuss browser or /discuss settings.");
-				if (mode === "settings" || !settings) return await command.handler("", ctx);
-				const profile = settings[settings.provider]!;
-				const material = buildDiscussionContext(ctx.sessionManager.getBranch());
-				if (!material) throw new Error("There is no reply to discuss yet.");
-				discussion?.close();
-				cancelStream();
-				active?.abort();
-
-				const forceBrowser = mode === "browser";
-				if (!forceBrowser && ctx.hasUI && typeof ctx.ui.custom === "function" && deps.supportsNativeOverlay()) {
-					if (overlayActive) return;
-					overlayActive = true;
-					try {
-						const result = await deps.runOverlayDiscussion(ctx, { profile, reply: material });
-						const sent = Boolean(result.transcript);
-						if (result.transcript) {
-							pi.sendUserMessage(`[Voice discussion]\n${result.transcript}`, isIdle(ctx) ? undefined : { deliverAs: "followUp" });
-						}
-						if (result.seconds > 0 || result.error) {
-							const suffix = sent ? " Transcript sent." : "";
-							ctx.ui.notify(`Discussion ended after ${result.seconds} s, about $${result.usd.toFixed(3)}.${suffix}${result.error ? ` ${result.error}` : ""}`, result.error ? "warning" : "info");
-						}
-					} finally {
-						overlayActive = false;
-					}
-					return;
-				}
-
-				const current = await deps.startDiscussion({
-					profile,
-					reply: material,
-					send: transcript => pi.sendUserMessage(`[Voice discussion]\n${transcript}`, isIdle(ctx) ? undefined : { deliverAs: "followUp" }),
-					ended: ({ seconds, usd, sent, error }) => {
-						if (discussion === current) discussion = undefined;
-						if (seconds > 0 || error) {
-							const suffix = sent ? " Transcript sent." : "";
-							ctx.ui.notify(`Discussion ended after ${seconds} s, about $${usd.toFixed(3)}.${suffix}${error ? ` ${error}` : ""}`, error ? "warning" : "info");
-						}
-					},
-				});
-				discussion = current;
-				deps.openUrl(current.url);
-				ctx.ui.notify(`Discussion page: ${current.url}`, "info");
-			} catch (error) {
-				ctx.ui.notify(error instanceof Error ? error.message : "The discussion could not start.", "warning");
+	async function startVoiceDiscussion(ctx: ExtensionContext, forceBrowser = false) {
+		try {
+			if (!loaded) {
+				settings = await deps.loadSettings();
+				loaded = true;
 			}
+			if (!settings) return await command.handler("", ctx);
+			const profile = settings[settings.provider]!;
+			const material = buildDiscussionContext(ctx.sessionManager.getBranch());
+			if (!material) throw new Error("There is no reply to discuss yet.");
+			discussion?.close();
+			cancelStream();
+			active?.abort();
+
+			if (!forceBrowser && ctx.hasUI && typeof ctx.ui.custom === "function" && deps.supportsNativeOverlay()) {
+				if (overlayActive) return;
+				overlayActive = true;
+				try {
+					const result = await deps.runOverlayDiscussion(ctx, { profile, reply: material });
+					const sent = Boolean(result.transcript);
+					if (result.transcript) {
+						pi.sendUserMessage(`[Voice discussion]\n${result.transcript}`, isIdle(ctx) ? undefined : { deliverAs: "followUp" });
+					}
+					if (result.seconds > 0 || result.error) {
+						const suffix = sent ? " Transcript sent." : "";
+						ctx.ui.notify(`Discussion ended after ${result.seconds} s, about $${result.usd.toFixed(3)}.${suffix}${result.error ? ` ${result.error}` : ""}`, result.error ? "warning" : "info");
+					}
+				} finally {
+					overlayActive = false;
+				}
+				return;
+			}
+
+			const current = await deps.startDiscussion({
+				profile,
+				reply: material,
+				send: transcript => pi.sendUserMessage(`[Voice discussion]\n${transcript}`, isIdle(ctx) ? undefined : { deliverAs: "followUp" }),
+				ended: ({ seconds, usd, sent, error }) => {
+					if (discussion === current) discussion = undefined;
+					if (seconds > 0 || error) {
+						const suffix = sent ? " Transcript sent." : "";
+						ctx.ui.notify(`Discussion ended after ${seconds} s, about $${usd.toFixed(3)}.${suffix}${error ? ` ${error}` : ""}`, error ? "warning" : "info");
+					}
+				},
+			});
+			discussion = current;
+			deps.openUrl(current.url);
+			ctx.ui.notify(`Discussion page: ${current.url}`, "info");
+		} catch (error) {
+			ctx.ui.notify(error instanceof Error ? error.message : "The discussion could not start.", "warning");
+		}
+	}
+
+	const discuss = {
+		description: "Discuss the last reply by voice with Gemini Live",
+		handler: async (args: string, ctx: ExtensionContext) => {
+			if (args.trim()) {
+				ctx.ui.notify("Use /discuss, /discuss-browser or /discuss-settings.", "warning");
+				return;
+			}
+			return startVoiceDiscussion(ctx);
 		},
 	};
 	pi.registerCommand("discuss", discuss);
+	pi.registerCommand("discuss-settings", {
+		description: "Choose a voice provider, discussion model, voice and read-aloud preferences",
+		handler: (_args, ctx) => command.handler("", ctx),
+	});
+	pi.registerCommand("discuss-browser", {
+		description: "Discuss the last reply by voice in a browser",
+		handler: (_args, ctx) => startVoiceDiscussion(ctx, true),
+	});
 	pi.registerCommand("besprechen", { ...discuss, description: "Letzte Antwort per Sprache besprechen und das Transkript an Pi senden" });
 	pi.registerShortcut?.("ctrl+shift+v", {
 		description: "Discuss the last reply by voice",
-		handler: ctx => discuss.handler("", ctx),
+		handler: ctx => startVoiceDiscussion(ctx),
 	});
 
 	pi.on("agent_start", (_event, ctx) => {

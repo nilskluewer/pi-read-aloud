@@ -45,7 +45,7 @@ try {
     try { return [JSON.parse(line)]; } catch { return []; }
   }).find(event => event.type === "response" && event.command === "get_commands");
   assert(response?.success, output);
-  for (const name of ["read-aloud", "vorlesen", "discuss", "besprechen"]) {
+  for (const name of ["read-aloud", "vorlesen", "discuss", "discuss-settings", "discuss-browser", "besprechen"]) {
     assert(response.data.commands.some(command => command.source === "extension" && command.name === name), output);
   }
   console.log("Packed extension registers its commands in Pi.");

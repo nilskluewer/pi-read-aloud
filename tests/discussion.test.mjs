@@ -526,8 +526,7 @@ test("/discuss uses the native Pi overlay on macOS and registers ctrl+shift+v sh
   assert.equal(browserCalls, 0);
   assert.deepEqual(messages, [["[Voice discussion]\nassistant: Good?\nuser: Yes.", undefined]]);
 
-  // Explicit /discuss browser still opens browser mode
-  await commands.get("discuss").handler("browser", ctx);
+  await commands.get("discuss-browser").handler("", ctx);
   assert.equal(browserCalls, 1);
 });
 
@@ -584,7 +583,7 @@ test("a profile switch cannot silently reroute a running discussion", async () =
   await h.run("discuss");
   const choices = ["Provider: Google Cloud: example-project (eu)", "Gemini Developer API", "Close"];
   h.ctx.ui.select = async () => choices.shift();
-  await h.run("discuss", "settings");
+  await h.run("discuss-settings");
   assert.match(h.state.notices.at(-1), /End or discard/);
   assert.equal(h.state.options.profile, profile);
 });
@@ -603,13 +602,22 @@ test("/discuss uses the active Developer API profile even when Cloud is configur
   assert.equal(api.state.opened.length, 1);
 });
 
-test("/discuss settings and first run do not start a Live session", async () => {
+test("/discuss-settings and first run open setup without a Live session", async () => {
   for (const settings of [undefined, cloudSettings]) {
     const h = extension({ settings });
     const prompts = [];
     h.ctx.ui.select = async title => { prompts.push(title); };
-    await h.run("discuss", settings ? "settings" : "");
+    await h.run(settings ? "discuss-settings" : "discuss");
     assert.equal(prompts.length, 1);
+    assert.equal(h.state.options, undefined);
+  }
+});
+
+test("/discuss directs arguments to standalone commands without starting audio", async () => {
+  const h = extension({ settings: cloudSettings });
+  for (const arg of ["settings", "browser"]) {
+    await h.run("discuss", arg);
+    assert(h.state.notices.at(-1).includes("/discuss-" + arg));
     assert.equal(h.state.options, undefined);
   }
 });

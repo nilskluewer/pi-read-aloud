@@ -15,11 +15,11 @@ pi install npm:@nilskluewer/pi-voice-discuss
 
 **Upgrading from Pi Read Aloud?** First run `pi remove npm:@nilskluewer/pi-read-aloud` if you installed the old npm package. If you installed from GitHub, update that checkout instead of installing a second copy. Move any standalone `vorlesen` extension out of Pi's extensions directory. Your existing `~/.pi/agent/pi-read-aloud.json` and `vorlesen.key` still work.
 
-Requires Node.js 22.19+ and Pi with `agent_settled` support. On Windows, discussions use a browser with microphone access on `127.0.0.1`. On macOS, the native Pi overlay compiles a Swift audio helper on first use (requires Apple Command Line Tools). Use `/discuss browser` to skip the helper.
+Requires Node.js 22.19+ and Pi with `agent_settled` support. On Windows, discussions use a browser with microphone access on `127.0.0.1`. On macOS, the native Pi overlay compiles a Swift audio helper on first use (requires Apple Command Line Tools). Use `/discuss-browser` to skip the helper.
 
 ## Start a discussion
 
-1. Run `/discuss settings` and choose a provider, credentials and voice. The **Discussion model** and **Read-aloud model** are separate. You don't need to turn on read-aloud to discuss a reply.
+1. Run `/discuss-settings` and choose a provider, credentials and voice. The **Discussion model** and **Read-aloud model** are separate. You don't need to turn on read-aloud to discuss a reply.
 2. After Pi replies, run `/discuss` or `/besprechen`, or press **Ctrl+Shift+V**. If the browser opens, press **Start** and allow microphone access.
 3. Talk through the reply. In the macOS overlay, **M** or **Space** mutes the mic, **H** toggles headphone mode when supported, and **↑/↓** scrolls the transcript.
 4. Press **Enter** or **End & send** to send the `user:` and `assistant:` turns to Pi under `[Voice discussion]`. Pi queues the message if it's busy. Use **Esc** or **Discard** to close without sending. No transcript is sent if there's no transcribed user speech.
@@ -43,7 +43,7 @@ A discussion sends microphone audio and recent session context to the selected p
 
 | Command | Effect |
 | --- | --- |
-| `/read-aloud` or `/vorlesen` | Open the same settings as `/discuss settings`, including a voice preview. |
+| `/read-aloud` or `/vorlesen` | Open the same settings as `/discuss-settings`, including a voice preview. |
 | `/read-aloud toggle` or `/vorlesen toggle` | Toggle speech for this session. Enabling it while idle also reads the last finished reply. |
 | `/read-aloud 1.25` | Set playback speed (0.75×–2.5×). |
 | `/vorlesen tempo` | Show the current speed. |
@@ -54,4 +54,4 @@ Speech starts off in every session. When enabled, it sends cleaned reply chunks 
 
 ## Development
 
-Run `npm ci --omit=peer` and `npm test`. With Pi installed globally, `npm run smoke` packs and installs the extension in a temporary directory and checks all four commands over Pi RPC. Tests use mock providers and local WebSockets. A real voice session requires microphone access and provider credentials.
+Run `npm ci --omit=peer` and `npm test`. With Pi installed globally, `npm run smoke` packs and installs the extension in a temporary directory and checks all six commands over Pi RPC. Tests use mock providers and local WebSockets. A real voice session requires microphone access and provider credentials.
