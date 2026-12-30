@@ -581,7 +581,7 @@ test("/discuss sends the verbatim transcript to the session and receives new rep
 test("a profile switch cannot silently reroute a running discussion", async () => {
   const h = extension({ settings: { ...cloudSettings, api: apiProfile } });
   await h.run("discuss");
-  const choices = ["Provider: Google Cloud: example-project (eu)", "Gemini Developer API", "Close"];
+  const choices = ["Switch provider: Google Cloud → Gemini Developer API", "Gemini Developer API", "Close"];
   h.ctx.ui.select = async () => choices.shift();
   await h.run("discuss-settings");
   assert.match(h.state.notices.at(-1), /End or discard/);

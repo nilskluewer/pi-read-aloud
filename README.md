@@ -19,7 +19,7 @@ Requires Node.js 22.19+ and Pi with `agent_settled` support. On Windows, discuss
 
 ## Start a discussion
 
-1. Run `/discuss-settings` and choose a provider, credentials and voice. The **Discussion model** and **Read-aloud model** are separate. You don't need to turn on read-aloud to discuss a reply.
+1. Run `/discuss-settings` and choose a provider, credentials and voice. To change providers, select **Switch provider** at the top. The **Discussion model** and **Read-aloud model** are separate. You don't need to turn on read-aloud to discuss a reply.
 2. After Pi replies, run `/discuss` or `/besprechen`, or press **Ctrl+Shift+V**. If the browser opens, press **Start** and allow microphone access.
 3. Talk through the reply. In the macOS overlay, **M** or **Space** mutes the mic, **H** toggles headphone mode when supported, and **↑/↓** scrolls the transcript.
 4. Press **Enter** or **End & send** to send the `user:` and `assistant:` turns to Pi under `[Voice discussion]`. Pi queues the message if it's busy. Use **Esc** or **Discard** to close without sending. No transcript is sent if there's no transcribed user speech.
@@ -28,8 +28,10 @@ Requires Node.js 22.19+ and Pi with `agent_settled` support. On Windows, discuss
 
 | Provider | Gemini Live discussion models | Credentials |
 | --- | --- | --- |
-| [Gemini Developer API](https://ai.google.dev/gemini-api/docs/live-api/get-started-websocket) | `gemini-live-1` (default), `gemini-4-live`, `gemini-3.8-live` | Set `GEMINI_API_KEY` before starting Pi, or put the key alone in `~/.pi/agent/vorlesen.key`. No Cloud project setup in Pi is needed. |
+| [Gemini Developer API](https://ai.google.dev/gemini-api/docs/live-api/get-started-websocket) | `gemini-live-1` (default), `gemini-4-live`, `gemini-3.8-live` | Run `/login` → **Google**, then select **Shared Gemini key** in `/discuss-settings`. No Cloud project setup in Pi is needed. |
 | [Google Cloud (Vertex AI)](https://docs.cloud.google.com/gemini/platform/models/gemini/3-8-live) | `gemini-3.8-live` | Choose a project ID or number, a location (`eu`, `us`, `global`) and a Cloud authentication method. |
+
+**Shared Gemini key:** `GEMINI_API_KEY` takes precedence, followed by an existing Web Search `gemini.key` entry and then Pi’s `google.key` in `~/.pi/agent/auth.json`. Use a literal API key or supply it via the environment; command references are not executed. **Check Gemini API key** tests model catalog access without sending audio or chat. Existing environment-only and legacy file profiles stay pinned until you change Authentication. Keep `auth.json` private.
 
 For Google Cloud, choose Application Default Credentials (for example, `gcloud auth application-default login`), service account impersonation via ADC, or an absolute path to a service account JSON key file. The `eu` and `us` options use their respective multi-region endpoints.
 

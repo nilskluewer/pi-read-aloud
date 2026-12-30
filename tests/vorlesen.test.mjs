@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -10,10 +10,64 @@ import { StreamChunker, splitSpeechChunks } from "../extensions/vorlesen/chunker
 import { showSettings } from "../extensions/vorlesen/pane.ts";
 import { ensureSupportedPlatform, macosPlayerArgs, playMacos, playMacosStream, sanitizedEnv } from "../extensions/vorlesen/player.ts";
 import { loadSettings, parseSettings, saveSettings } from "../extensions/vorlesen/settings.ts";
-import { synthesize, synthesizeCloud } from "../extensions/vorlesen/speech.ts";
+import { checkDeveloperKey, readApiKey, synthesize, synthesizeCloud } from "../extensions/vorlesen/speech.ts";
 
 const api = { model: "gemini-3.8-flash-lite-tts", voice: "Sulafat", auth: "env" };
 const cloud = { ...api, project: "example-project", location: "eu", auth: { method: "adc" } };
+test("shared Gemini authentication respects explicit overrides and never executes references", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-shared-gemini-"));
+  const file = join(dir, "auth.json");
+  const before = process.env.GEMINI_API_KEY;
+  t.after(async () => {
+    if (before === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = before;
+    await rm(dir, { recursive: true, force: true });
+  });
+  delete process.env.GEMINI_API_KEY;
+  const resolve = async () => readApiKey("shared", dir);
+  await assert.rejects(resolve(), /login/);
+  const google = { type: "api_key", key: " pi-example " };
+  await writeFile(file, JSON.stringify({ google }));
+  assert.equal(await resolve(), "pi-example");
+  await writeFile(file, JSON.stringify({ google, gemini: { key: "search-example" } }));
+  assert.equal(await resolve(), "search-example");
+  process.env.GEMINI_API_KEY = "env-example";
+  assert.equal(await resolve(), "env-example");
+  delete process.env.GEMINI_API_KEY;
+  for (const key of ["!example", "$REFERENCE"]) {
+    await writeFile(file, JSON.stringify({ google: { ...google, key } }));
+    await assert.rejects(resolve(), /reference/);
+  }
+  await writeFile(file, "not-json");
+  await assert.rejects(resolve(), /auth\.json/);
+});
+
+test("legacy credentials are pinned and key checks only request the model catalog", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-voice-auth-"));
+  const before = process.env.GEMINI_API_KEY;
+  t.after(async () => {
+    if (before === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = before;
+    await rm(dir, { recursive: true, force: true });
+  });
+  delete process.env.GEMINI_API_KEY;
+  await writeFile(join(dir, "auth.json"), JSON.stringify({ google: { type: "api_key", key: "shared-example" } }));
+  await assert.rejects(readApiKey("file", dir), /Legacy/);
+  await assert.rejects(readApiKey("env", dir), /GEMINI_API_KEY/);
+  await writeFile(join(dir, "vorlesen.key"), "old-example");
+  process.env.GEMINI_API_KEY = "env-example";
+  assert.equal(await readApiKey("file", dir), "old-example");
+  const request = t.mock.method(globalThis, "fetch", async () => new Response("{}"));
+  await checkDeveloperKey("shared");
+  const [url, opts] = request.mock.calls[0].arguments;
+  assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1");
+  assert.equal(opts.headers["x-goog-api-key"], "env-example");
+  assert.equal(opts.body, undefined);
+  assert.equal(opts.redirect, "error");
+  request.mock.mockImplementation(async () => new Response("env-example", { status: 403 }));
+  await assert.rejects(checkDeveloperKey("shared"), e => /403/.test(e.message) && !e.message.includes("env-example"));
+});
+
 const signal = () => new AbortController().signal;
 const audioFixture = () => {
   const wav = Buffer.alloc(44);
@@ -179,10 +233,10 @@ test("showSettings configures a provider, preserves the other on switch, and con
     "Google Cloud",
     "eu",
     "Application Default Credentials (ADC)",
-    // Settings pane: switch provider -> Gemini Developer API -> env auth
-    "Provider: Google Cloud: example-project (eu)",
+    // Settings pane: switch to the shared Developer API profile
+    "Switch provider: Google Cloud → Gemini Developer API",
     "Gemini Developer API",
-    "GEMINI_API_KEY environment variable",
+    "Shared Gemini key (GEMINI_API_KEY or Pi login)",
     "Discussion model: gemini-live-1",
     "gemini-4-live",
     // Settings pane: preview (confirm false -> stays open), then preview (confirm true)
@@ -192,7 +246,11 @@ test("showSettings configures a provider, preserves the other on switch, and con
   const inputs = ["example-project"];
   const confirms = [false, true];
   const ui = {
-    select: async () => selects.shift(),
+    select: async (_title, choices) => {
+      const answer = selects.shift();
+      assert(choices.includes(answer), `Missing settings choice: ${answer}`);
+      return answer;
+    },
     input: async () => inputs.shift(),
     confirm: async () => confirms.shift(),
     notify: (message) => notices.push(message),
@@ -207,7 +265,8 @@ test("showSettings configures a provider, preserves the other on switch, and con
   });
 
   assert.equal(current?.provider, "api");
-  assert.equal(current?.api?.auth, "env");
+  assert.equal(current?.api?.auth, "shared");
+  assert.equal(parseSettings(current).api.auth, "shared");
   assert.equal(current.api.liveModel, "gemini-4-live");
   assert.equal(current.api.model, "gemini-3.8-flash-lite-tts");
   assert.equal(current?.cloud?.project, "example-project");

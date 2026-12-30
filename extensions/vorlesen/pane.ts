@@ -1,7 +1,8 @@
+import { checkDeveloperKey } from "./speech.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
-	apiLiveModels, credentialPath, keyPath, liveModel, locations, models, projectId, serviceAccountEmail, voices,
-	type CloudAuth, type CloudProfile, type Provider, type Settings,
+	apiLiveModels, credentialPath, liveModel, locations, models, projectId, serviceAccountEmail, voices,
+	type ApiProfile, type CloudAuth, type CloudProfile, type Provider, type Settings,
 } from "./settings.ts";
 
 type UI = ExtensionContext["ui"];
@@ -22,16 +23,18 @@ async function select<T extends string>(ui: UI, title: string, choices: readonly
 	return (await ui.select(title, ordered)) as T | undefined;
 }
 
-async function chooseApiAuth(ui: UI, current?: "env" | "file") {
-	ui.notify("Gemini Developer API: free quota depends on the model and project tier. An API key alone does not guarantee free usage.", "info");
-	const env = "GEMINI_API_KEY environment variable";
-	const file = "vorlesen.key file in the Pi agent directory";
-	const choice = await select(ui, "Developer API key source", [env, file], current === "file" ? file : env);
-	if (choice === env) return "env" as const;
-	if (choice === file) {
-		ui.notify(`Key file: ${keyPath}`, "info");
-		return "file" as const;
-	}
+const apiAuthNames = {
+	shared: "Shared Gemini key (GEMINI_API_KEY or Pi login)",
+	env: "GEMINI_API_KEY only",
+	file: "Legacy key file",
+};
+
+async function chooseApiAuth(ui: UI, current: ApiProfile["auth"] = "shared") {
+	ui.notify("Use /login → Google to save a shared Gemini key. GEMINI_API_KEY takes precedence. An API key alone does not guarantee free usage.", "info");
+	const options: ApiProfile["auth"][] = ["shared", "env"];
+	if (current === "file") options.push("file");
+	const choice = await select(ui, "Developer API key source", options.map(id => apiAuthNames[id]), apiAuthNames[current]);
+	return options.find(id => apiAuthNames[id] === choice);
 }
 
 async function chooseCloudAuth(ui: UI, current?: CloudAuth): Promise<CloudAuth | undefined> {
@@ -93,25 +96,33 @@ export async function showSettings(ui: UI, actions: PaneActions) {
 	for (;;) {
 		const settings = actions.load()!;
 		const profile = settings[settings.provider]!;
-		const provider = `Provider: ${providerLabel(settings)}`;
+		const provider = settings.provider === "cloud"
+			? `Switch provider: ${cloudName} → ${apiName}`
+			: `Switch provider: ${apiName} → ${cloudName}`;
 		const auth = `Authentication: ${settings.provider === "cloud" ? authNames[settings.cloud!.auth.method]
-			: settings.api!.auth === "env" ? "GEMINI_API_KEY" : "vorlesen.key"}`;
+			: apiAuthNames[settings.api!.auth]}`;
 		const live = `Discussion model: ${liveModel(profile)}`;
 		const model = `Read-aloud model: ${profile.model}`;
 		const voice = `Voice: ${profile.voice}`;
 		const speed = `Speed: ${settings.speed}×`;
 		const toggle = actions.enabled() ? "Turn read-aloud off" : "Turn read-aloud on for this session";
 		const project = "Change Google Cloud project or location";
+		const validate = "Check Gemini API key";
 		const preview = "Play a fixed voice sample";
 		const choices = [provider, live, voice, auth, toggle, model, speed];
-		if (settings.provider === "cloud") choices.push(project);
+		choices.push(settings.provider === "cloud" ? project : validate);
 		choices.push(preview, "Close");
-		const choice = await ui.select("Pi Voice Discuss settings", choices);
+		const choice = await ui.select(`Pi Voice Discuss settings · ${providerLabel(settings)}`, choices);
 		if (!choice || choice === "Close") return;
 		try {
 			if (choice === toggle) {
 				await actions.toggle();
 				return;
+			}
+			if (choice === validate && settings.provider === "api") {
+				await checkDeveloperKey(settings.api!.auth);
+				ui.notify("Gemini model catalog is accessible. No audio or chat context was sent.", "info");
+				continue;
 			}
 			if (choice === preview) {
 				if (await ui.confirm("Play voice sample?", `Sends a fixed sample to ${providerLabel(settings)}. This uses quota and may incur charges.`)) {

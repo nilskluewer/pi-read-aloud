@@ -6,7 +6,6 @@ import { dirname, isAbsolute, join } from "node:path";
 export const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
 export const configPath = join(agentDir, "pi-voice-discuss.json");
 const legacyConfigPath = join(agentDir, "pi-read-aloud.json");
-export const keyPath = join(agentDir, "vorlesen.key");
 export const models = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"] as const;
 export const apiLiveModels = ["gemini-live-1", "gemini-4-live", "gemini-3.8-live"] as const;
 export const cloudLiveModel = "gemini-3.8-live";
@@ -15,7 +14,7 @@ export const locations = ["eu", "us", "global"] as const;
 export type CloudLocation = (typeof locations)[number];
 export type Provider = "api" | "cloud";
 type VoiceSettings = { model: (typeof models)[number]; voice: (typeof voices)[number] };
-export type ApiProfile = VoiceSettings & { auth: "env" | "file"; liveModel?: (typeof apiLiveModels)[number] };
+export type ApiProfile = VoiceSettings & { auth: "shared" | "env" | "file"; liveModel?: (typeof apiLiveModels)[number] };
 export type CloudAuth = { method: "adc" } | { method: "impersonation"; email: string } | { method: "service-account"; path: string };
 export type CloudProfile = VoiceSettings & { auth: CloudAuth; project: string; location: CloudLocation };
 export type LiveProfile = ApiProfile | CloudProfile;
@@ -71,7 +70,7 @@ export function parseSettings(value: unknown): Settings {
 	const settings: Settings = { version: 1, provider, speed };
 	if (data.api !== undefined) {
 		const api = object(data.api);
-		settings.api = { ...voiceSettings(api), auth: option(api.auth, ["env", "file"]) };
+		settings.api = { ...voiceSettings(api), auth: option(api.auth, ["shared", "env", "file"]) };
 		if (api.liveModel !== undefined) settings.api.liveModel = option(api.liveModel, apiLiveModels);
 	}
 	if (data.cloud !== undefined) {
