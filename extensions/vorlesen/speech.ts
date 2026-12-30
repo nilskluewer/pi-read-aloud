@@ -1,22 +1,50 @@
 import { readFile } from "node:fs/promises";
-import { keyPath, type ApiProfile, type CloudProfile, type CloudAuth } from "./settings.ts";
+import { join } from "node:path";
+import { agentDir, type ApiProfile, type CloudProfile, type CloudAuth } from "./settings.ts";
 const style = "Warm, calm and natural. Read at a conversational pace.";
 
-const cloudHosts = {
+export const cloudHosts = {
 	global: "aiplatform.googleapis.com",
 	us: "aiplatform.us.rep.googleapis.com",
 	eu: "aiplatform.eu.rep.googleapis.com",
 } as const;
 
-export async function readApiKey(auth: ApiProfile["auth"]) {
-	if (auth === "env") {
-		const key = process.env.GEMINI_API_KEY?.trim();
-		if (key) return key;
-		throw new Error("Set GEMINI_API_KEY before using the Gemini Developer API.");
+export async function readApiKey(auth: ApiProfile["auth"], directory = agentDir): Promise<string> {
+	if (auth === "file") {
+		const saved = await readFile(join(directory, "vorlesen.key"), "utf8").catch(() => "");
+		if (saved.trim()) return saved.trim();
+		throw new Error("Legacy key file unavailable. Select shared authentication in /discuss-settings.");
 	}
-	const key = await readFile(keyPath, "utf8").then(value => value.trim()).catch(() => "");
-	if (key) return key;
-	throw new Error("Place your API key in vorlesen.key in the Pi agent directory.");
+	const env = process.env.GEMINI_API_KEY?.trim();
+	if (env) return env;
+	if (auth === "env") throw new Error("Set GEMINI_API_KEY before using the Gemini Developer API.");
+	let credentials;
+	try {
+		credentials = JSON.parse(await readFile(join(directory, "auth.json"), "utf8"));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+			throw new Error("Could not read Pi's auth.json. Fix it or set GEMINI_API_KEY.");
+		}
+	}
+	// Preserve existing Web Search identities when both entries exist.
+	const entry = credentials?.gemini ?? credentials?.google;
+	const key = typeof entry?.key === "string" ? entry.key.trim() : "";
+	if (entry && ((entry.type && entry.type !== "api_key") || /^[!$]/.test(key))) {
+		throw new Error("Use a Gemini API key, not a credential reference. Set GEMINI_API_KEY instead.");
+	}
+	if (!key) throw new Error("No Gemini API key. Run /login and select Google, or set GEMINI_API_KEY before starting Pi.");
+	return key;
+}
+
+export async function checkDeveloperKey(auth: ApiProfile["auth"]) {
+	const key = await readApiKey(auth);
+	const response = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", {
+		headers: { "x-goog-api-key": key },
+		redirect: "error",
+		signal: AbortSignal.timeout(10_000),
+	}).catch(() => { throw new Error("Could not reach the Gemini Developer API."); });
+	await response.body?.cancel();
+	if (!response.ok) throw new Error(`Gemini model catalog returned HTTP ${response.status}. Check key access and quota.`);
 }
 
 function decodeWav(audio: string | undefined) {
@@ -81,7 +109,7 @@ async function createClient(auth: CloudAuth) {
 	return new Impersonated({ sourceClient, targetPrincipal: auth.email, targetScopes: scopes });
 }
 
-async function accessToken(auth: CloudAuth) {
+export async function accessToken(auth: CloudAuth) {
 	try {
 		let client = clients.get(auth);
 		if (!client) {

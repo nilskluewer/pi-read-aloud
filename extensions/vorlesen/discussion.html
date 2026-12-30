@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Pi Voice Discuss</title>
+<style>
+	:root { color-scheme: light dark; --bg: light-dark(#fafaf9, #161615); --fg: light-dark(#1c1b1a, #ecebe8); --muted: light-dark(#6b6964, #9b9890); --line: light-dark(#e2e0db, #32312e); --accent: light-dark(#0b6e5d, #4fc3a8); --card: light-dark(#fff, #1f1e1c); }
+	* { box-sizing: border-box; }
+	body { margin: 0; height: 100vh; display: grid; grid-template-rows: auto 1fr auto; font: 16px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--fg); }
+	header, footer, main { width: 100%; max-width: 760px; margin: 0 auto; padding: 18px 24px; }
+	header { display: flex; align-items: center; justify-content: space-between; gap: 16px; border-bottom: 1px solid var(--line); }
+	h1 { margin: 0; font-size: 18px; font-weight: 600; }
+	.controls { display: flex; align-items: center; gap: 14px; font-size: 13px; color: var(--muted); }
+	.controls label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; white-space: nowrap; }
+	.controls select { max-width: 200px; font: inherit; color: var(--fg); background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px; }
+	#meta { font-variant-numeric: tabular-nums; white-space: nowrap; }
+	main { overflow-y: auto; }
+	main p { margin: 0 0 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
+	main p::before { content: attr(data-label); display: block; color: var(--muted); font-size: 13px; }
+	footer { display: flex; align-items: center; gap: 12px; border-top: 1px solid var(--line); }
+	button { font: inherit; font-weight: 600; padding: 8px 18px; border: 0; border-radius: 8px; background: var(--accent); color: var(--bg); cursor: pointer; white-space: nowrap; }
+	button.secondary { background: transparent; color: var(--muted); border: 1px solid var(--line); font-weight: 500; }
+	button.secondary:hover:not(:disabled) { color: var(--fg); border-color: var(--muted); }
+	button:disabled { opacity: .45; cursor: default; }
+	#status { color: var(--muted); font-size: 14px; }
+	#level { margin-left: auto; width: 96px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; flex: none; }
+	#level i { display: block; height: 100%; width: 100%; background: var(--accent); transform-origin: left; transform: scaleX(0); }
+</style>
+<header>
+	<h1>Discuss the last reply</h1>
+	<div class="controls">
+		<select id="mic" title="Microphone input (pick built-in mic to keep Bluetooth headphones in high-quality mode)" hidden></select>
+		<label title="Disables browser echo cancellation and voice processing for much better playback quality with headphones"><input id="headphones" type="checkbox"> Headphones</label>
+		<span id="meta"></span>
+	</div>
+</header>
+<main id="log" aria-live="polite"></main>
+<footer>
+	<button id="button">Start</button>
+	<button id="cancel" class="secondary" hidden>Discard</button>
+	<span id="status">Uses your microphone. Audio and recent Pi context go to {{provider}}. Only End &amp; send shares the transcript with Pi.</span>
+	<div id="level" aria-hidden="true"><i></i></div>
+</footer>
+<script>
+const $ = id => document.getElementById(id);
+const log = $("log"), button = $("button"), cancel = $("cancel"), status = $("status"), bar = $("level").firstChild, micSelect = $("mic"), headphones = $("headphones");
+const labels = { user: "user", model: "assistant" };
+const worklet = `
+registerProcessor("mic", class extends AudioWorkletProcessor {
+	constructor() { super(); this.out = new Int16Array(1600); this.n = 0; this.sum = 0; this.count = 0; this.phase = 0; }
+	process([input]) {
+		const ch = input[0];
+		if (!ch) return true;
+		for (let i = 0; i < ch.length; i++) {
+			this.sum += ch[i]; this.count++; this.phase += 16000;
+			if (this.phase < sampleRate) continue;
+			this.phase -= sampleRate;
+			const s = Math.max(-1, Math.min(1, this.sum / this.count));
+			this.out[this.n++] = s < 0 ? s * 32768 : s * 32767;
+			this.sum = this.count = 0;
+			if (this.n === this.out.length) {
+				const buf = this.out.slice().buffer;
+				this.port.postMessage(buf, [buf]);
+				this.n = 0;
+			}
+		}
+		return true;
+	}
+});
+registerProcessor("player", class extends AudioWorkletProcessor {
+	constructor() {
+		super();
+		this.queue = [];
+		this.qIdx = 0;
+		this.avail = 0;
+		this.step = 24000 / sampleRate;
+		this.frac = 0;
+		this.hist = [0, 0, 0, 0];
+		this.primed = false;
+		this.buffering = true;
+		this.threshold = 2400;
+		this.waitSamples = 0;
+		this.maxWait = Math.round(sampleRate * 0.15);
+		this.fadeIn = 0;
+		this.fadeSamples = 0;
+		this.lastOut = 0;
+		this.port.onmessage = ({ data }) => {
+			if (data === "clear") {
+				this.queue = [];
+				this.qIdx = 0;
+				this.avail = 0;
+				this.buffering = true;
+				this.threshold = 2400;
+				this.primed = false;
+				this.waitSamples = 0;
+				this.fadeSamples = Math.abs(this.lastOut) > 1e-4 ? 128 : 0;
+				return;
+			}
+			if (data === "flush") {
+				if (this.buffering && this.avail > 0) this.threshold = 1;
+				return;
+			}
+			const view = new DataView(data);
+			const count = Math.floor(data.byteLength / 2);
+			if (count === 0) return;
+			const floats = new Float32Array(count);
+			for (let i = 0; i < count; i++) floats[i] = view.getInt16(i * 2, true) / 32768;
+			this.queue.push(floats);
+			this.avail += count;
+		};
+	}
+	nextInput() {
+		if (this.avail === 0) return undefined;
+		const chunk = this.queue[0];
+		const sample = chunk[this.qIdx++];
+		this.avail--;
+		if (this.qIdx >= chunk.length) {
+			this.queue.shift();
+			this.qIdx = 0;
+		}
+		return sample;
+	}
+	process(_inputs, outputs) {
+		const out = outputs[0]?.[0];
+		if (!out) return true;
+		for (let i = 0; i < out.length; i++) {
+			if (this.fadeSamples > 0) {
+				this.fadeSamples--;
+				const s = this.lastOut * (this.fadeSamples / 128);
+				out[i] = s;
+				if (this.fadeSamples === 0) this.lastOut = 0;
+				continue;
+			}
+			if (this.buffering) {
+				if (this.avail > 0) this.waitSamples++;
+				else this.waitSamples = 0;
+				if (this.avail < this.threshold && !(this.avail > 0 && this.waitSamples >= this.maxWait)) {
+					out[i] = 0;
+					continue;
+				}
+				this.buffering = false;
+				this.waitSamples = 0;
+				this.threshold = 2400;
+				this.fadeIn = 0;
+				if (!this.primed) {
+					const s0 = this.nextInput() ?? 0;
+					const s1 = this.nextInput() ?? s0;
+					const s2 = this.nextInput() ?? s1;
+					this.hist = [s0, s0, s1, s2];
+					this.frac = 0;
+					this.primed = true;
+				}
+			}
+			while (this.frac >= 1) {
+				const next = this.nextInput();
+				if (next === undefined) {
+					this.buffering = true;
+					this.threshold = 2400;
+					this.primed = false;
+					this.waitSamples = 0;
+					this.fadeSamples = Math.abs(this.lastOut) > 1e-4 ? 128 : 0;
+					break;
+				}
+				this.hist[0] = this.hist[1];
+				this.hist[1] = this.hist[2];
+				this.hist[2] = this.hist[3];
+				this.hist[3] = next;
+				this.frac -= 1;
+			}
+			if (this.buffering) {
+				if (this.fadeSamples > 0) {
+					this.fadeSamples--;
+					const s = this.lastOut * (this.fadeSamples / 128);
+					out[i] = s;
+					if (this.fadeSamples === 0) this.lastOut = 0;
+				} else {
+					out[i] = 0;
+				}
+				continue;
+			}
+			const t = this.frac;
+			const [y0, y1, y2, y3] = this.hist;
+			let sample = t === 0 ? y1 : (((-0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3) * t + (y0 - 2.5 * y1 + 2 * y2 - 0.5 * y3)) * t + (-0.5 * y0 + 0.5 * y2)) * t + y1;
+			if (this.fadeIn < 64) {
+				sample *= this.fadeIn / 64;
+				this.fadeIn++;
+			}
+			sample = Math.max(-1, Math.min(1, sample));
+			out[i] = sample;
+			this.lastOut = sample;
+			this.frac += this.step;
+		}
+		return true;
+	}
+});`;
+let socket, context, stream, micSource, micNode, playerNode, timer, startedAt, usd = 0, lastRole, lastLine, ended = false;
+
+function line(role, text, append) {
+	const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+	if (append && lastRole === role) lastLine.textContent += text;
+	else {
+		if (!text.trim()) return;
+		lastLine = document.createElement("p");
+		lastLine.className = role;
+		lastLine.dataset.label = labels[role];
+		lastLine.textContent = text.trimStart();
+		log.append(lastLine);
+	}
+	lastRole = role;
+	if (follow) log.scrollTop = log.scrollHeight;
+}
+function meta() {
+	const s = Math.floor((Date.now() - startedAt) / 1000);
+	$("meta").textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")} · about $${usd.toFixed(3)}`;
+}
+async function refreshMics(activeId) {
+	if (!navigator.mediaDevices?.enumerateDevices) return;
+	const devices = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "audioinput");
+	if (devices.length <= 1) { micSelect.hidden = true; return; }
+	const selected = activeId || micSelect.value;
+	micSelect.innerHTML = "";
+	for (const device of devices) {
+		const option = document.createElement("option");
+		option.value = device.deviceId;
+		option.textContent = device.label || "Microphone";
+		if (device.deviceId === selected) option.selected = true;
+		micSelect.append(option);
+	}
+	micSelect.hidden = false;
+}
+function micConstraints() {
+	const voiceProcessing = !headphones.checked;
+	const constraints = {
+		echoCancellation: voiceProcessing,
+		noiseSuppression: voiceProcessing,
+		autoGainControl: voiceProcessing,
+		channelCount: 1,
+	};
+	if (micSelect.value) constraints.deviceId = { exact: micSelect.value };
+	return { audio: constraints };
+}
+async function openMic() {
+	const next = await navigator.mediaDevices.getUserMedia(micConstraints());
+	micSource?.disconnect();
+	stream?.getTracks().forEach(track => track.stop());
+	stream = next;
+	const trackId = stream.getAudioTracks()[0]?.getSettings?.().deviceId;
+	await refreshMics(trackId);
+	if (context && micNode) {
+		micSource = context.createMediaStreamSource(stream);
+		micSource.connect(micNode);
+	}
+}
+function end(message, sent) {
+	if (ended) return;
+	ended = true;
+	clearInterval(timer);
+	playerNode?.port.postMessage("clear");
+	micSource?.disconnect();
+	stream?.getTracks().forEach(track => track.stop());
+	context?.close();
+	socket?.close();
+	bar.style.transform = "";
+	button.disabled = true;
+	button.textContent = "Ended";
+	cancel.hidden = true;
+	micSelect.disabled = true;
+	headphones.disabled = true;
+	status.textContent = message || (sent ? "Transcript sent to Pi." : "Ended. Run /discuss in Pi to start again.");
+}
+async function start() {
+	button.disabled = true;
+	status.textContent = "Waiting for the microphone…";
+	try {
+		await openMic();
+	} catch {
+		button.disabled = false;
+		status.textContent = "Microphone access is needed. Allow it and press Start again.";
+		return;
+	}
+	context = new AudioContext({ latencyHint: "interactive" });
+	if (context.state === "suspended") await context.resume();
+	const url = URL.createObjectURL(new Blob([worklet], { type: "text/javascript" }));
+	await context.audioWorklet.addModule(url);
+	URL.revokeObjectURL(url);
+	micNode = new AudioWorkletNode(context, "mic", { numberOfOutputs: 0, channelCount: 1, channelCountMode: "explicit" });
+	playerNode = new AudioWorkletNode(context, "player", { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1] });
+	playerNode.connect(context.destination);
+	micSource = context.createMediaStreamSource(stream);
+	micSource.connect(micNode);
+	status.textContent = "Connecting…";
+	socket = new WebSocket(`ws://${location.host}/${location.search}`);
+	socket.binaryType = "arraybuffer";
+	micNode.port.onmessage = ({ data }) => {
+		if (ended) return;
+		if (socket.readyState === WebSocket.OPEN) socket.send(data);
+		const samples = new Int16Array(data);
+		let sum = 0;
+		for (const sample of samples) sum += sample * sample;
+		bar.style.transform = `scaleX(${Math.min(1, Math.sqrt(sum / samples.length) / 6000)})`;
+	};
+	socket.onclose = () => end();
+	socket.onmessage = ({ data }) => {
+		if (typeof data !== "string") return playerNode.port.postMessage(data, [data]);
+		const event = JSON.parse(data);
+		if (event.type === "ready") {
+			startedAt = Date.now();
+			timer = setInterval(meta, 1000);
+			meta();
+			button.disabled = false;
+			button.textContent = "End & send";
+			cancel.hidden = false;
+			status.textContent = "Listening. You can interrupt at any time.";
+		}
+		if (event.type === "interrupted") playerNode.port.postMessage("clear");
+		if (event.type === "turnComplete") playerNode.port.postMessage("flush");
+		if (event.type === "transcript") line(event.role, event.text, true);
+		if (event.type === "cost") { usd = event.usd; meta(); }
+		if (event.type === "ended") end(event.error, event.sent);
+	};
+}
+micSelect.onchange = () => { if (stream && !ended) openMic().catch(() => {}); };
+headphones.onchange = () => { if (stream && !ended) openMic().catch(() => {}); };
+button.onclick = () => {
+	if (!socket) { start().catch(error => end(error.message)); return; }
+	if (socket.readyState === WebSocket.OPEN) socket.send("end");
+	else end();
+};
+cancel.onclick = () => {
+	if (socket?.readyState === WebSocket.OPEN) socket.send("cancel");
+	else end("Discarded. Nothing sent to Pi.", false);
+};
+</script>
+</html>

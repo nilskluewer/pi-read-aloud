@@ -1,56 +1,61 @@
-# Pi Read Aloud
+# Pi Voice Discuss
 
-[![npm version](https://img.shields.io/npm/v/@nilskluewer/pi-read-aloud?style=for-the-badge)](https://www.npmjs.com/package/@nilskluewer/pi-read-aloud)
+[![npm version](https://img.shields.io/npm/v/@nilskluewer/pi-voice-discuss?style=for-the-badge)](https://www.npmjs.com/package/@nilskluewer/pi-voice-discuss)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
 
-Read finished replies from the [Pi coding agent](https://pi.dev) aloud on Windows and macOS using Gemini text-to-speech (TTS). Supports both the Gemini Developer API and Google Cloud (Vertex AI / Gemini platform) in one package, and keeps the original German command `/vorlesen` alongside `/read-aloud`.
+Talk through a [Pi](https://pi.dev) reply with Gemini Live. Run `/discuss` to hear a short summary, ask questions and decide what to change. **End & send** puts the conversation transcript into your current Pi session as a user message. **Discard** leaves it out.
+
+Pi Voice Discuss was previously **Pi Read Aloud**. It still reads replies aloud, now sentence by sentence while Pi is writing.
 
 ## Install
 
-Requires Windows (with Windows PowerShell) or macOS (built-in `afplay`), Pi with the `agent_settled` event (tested on Pi 1.10.0+), and access to `gemini-3.8-flash-lite-tts` or `gemini-3.8-flash-tts` on either provider.
-
-Install from npm:
-
 ```sh
-pi install npm:@nilskluewer/pi-read-aloud
+pi install npm:@nilskluewer/pi-voice-discuss
 ```
 
-Or install from GitHub:
+**Upgrading from Pi Read Aloud?** First run `pi remove npm:@nilskluewer/pi-read-aloud` if you installed the old npm package. If you installed from GitHub, update that checkout instead of installing a second copy. Move any standalone `vorlesen` extension out of Pi's extensions directory. Your existing `~/.pi/agent/pi-read-aloud.json` and `vorlesen.key` still work.
 
-```sh
-pi install git:github.com/nilskluewer/pi-read-aloud
-```
+Requires Node.js 22.19+ and Pi with `agent_settled` support. On Windows, discussions use a browser with microphone access on `127.0.0.1`. On macOS, the native Pi overlay compiles a Swift audio helper on first use (requires Apple Command Line Tools). Use `/discuss-browser` to skip the helper.
 
-Use one source, not both.
+## Start a discussion
 
-If you already have the standalone `vorlesen` extension in your Pi extensions directory, move it outside that directory before installing so only one copy loads.
+1. Run `/discuss-settings` and choose a provider, credentials and voice. To change providers, select **Switch provider** at the top. The **Voice discussion** and **Read aloud** sections have independent model and voice settings. You don't need to turn on read-aloud to discuss a reply.
+2. Run `/discuss` or `/besprechen`, or press **Ctrl+Shift+V**. If the browser opens, press **Start** and allow microphone access.
+3. Talk through the reply. In the macOS overlay, **M** or **Space** mutes the mic, **H** toggles headphone mode when supported, and **↑/↓** scrolls the transcript.
+4. Press **Enter** or **End & send** to send the `user:` and `assistant:` turns to Pi under `[Voice discussion]`. Pi queues the message if it's busy. Use **Esc** or **Discard** to close without sending. No transcript is sent if there's no transcribed user speech.
 
-## Providers and authentication
+## Providers and models
 
-On first use, `/read-aloud` (or `/vorlesen`) opens a setup wizard and saves your choices to `pi-read-aloud.json` in your Pi agent directory (default: `~/.pi/agent`). It stores credential references only, never API keys or private key contents.
+| Provider | Gemini Live discussion models | Credentials |
+| --- | --- | --- |
+| [Gemini Developer API](https://ai.google.dev/gemini-api/docs/live-api/get-started-websocket) | `gemini-live-1` (default), `gemini-4-live`, `gemini-3.8-live` | Run `/login` → **Google**, then select **Shared Gemini key** in `/discuss-settings`. No Cloud project setup in Pi is needed. |
+| [Google Cloud (Vertex AI)](https://docs.cloud.google.com/gemini/platform/models/gemini/3-8-live) | `gemini-3.8-live` | Choose a project ID or number, a location (`eu`, `us`, `global`) and a Cloud authentication method. |
 
-- **Gemini Developer API:** Use `GEMINI_API_KEY` from Pi's environment or put the key alone in `~/.pi/agent/vorlesen.key`. Free quota depends on the model and project tier; an API key alone does not guarantee free usage. Requests set `store: false`.
-- **Google Cloud (Vertex AI / Gemini platform):** Choose a project ID or project number, location (`eu`, `us`, or `global`), and one authentication method:
-  - Application Default Credentials (`adc`), for example after `gcloud auth application-default login`
-  - Service account impersonation via ADC (target `.gserviceaccount.com` email)
-  - Explicit service account JSON key file (absolute path)
-  Requests use the selected project's billing, quota, and applicable Google Cloud terms.
+**Discussion voice:** Each provider remembers a separate voice for each Live model. Until you pick one, your existing voice is preserved. All models offer 30 standard presets. On `gemini-live-1` and `gemini-4-live`, choose **Browse Gemini voice library** to load the extended catalog by accent, including German and English. This requests voice metadata only. **Preview voice** uses the read-aloud voice, not the Live voice.
 
-You can switch between providers in the settings pane without losing the other provider's saved profile. If authentication fails or quota is exhausted, the extension reports the error and never falls back to the other provider.
+**Shared Gemini key:** `GEMINI_API_KEY` takes precedence, followed by an existing Web Search `gemini.key` entry and then Pi’s `google.key` in `~/.pi/agent/auth.json`. Use a literal API key or supply it via the environment; command references are not executed. **Check Gemini API key** tests model catalog access without sending audio or chat. Existing environment-only and legacy file profiles stay pinned until you change Authentication. Keep `auth.json` private.
 
-## Use
+For Google Cloud, choose Application Default Credentials (for example, `gcloud auth application-default login`), service account impersonation via ADC, or an absolute path to a service account JSON key file. The `eu` and `us` options use their respective multi-region endpoints.
+
+Settings are saved to `~/.pi/agent/pi-voice-discuss.json`. Pi reads the legacy `pi-read-aloud.json` if the new file is absent. Both store credential references, not key contents. Each provider keeps its own profile. The extension never switches providers automatically on authentication, quota or model errors. Availability and charges depend on your project and tier. The running estimate uses uncached list prices, not your actual bill.
+
+### What gets shared
+
+A discussion sends microphone audio and recent session context to the selected provider. Context includes the latest reply (up to 12,000 characters), recent user and assistant turns, summaries and short tool hints such as file names or command snippets (up to 24,000 characters in total). Raw tool results are excluded. Secret filtering is best effort. Both the overlay and browser use a snapshot of the last completed reply and its history. If Pi is still working, the unfinished turn and any later replies stay out of the discussion. Start a new discussion to include a newer reply. Discussions stop after 10 minutes. A disconnect or timeout never sends the transcript automatically. Discarding does not undo data already sent to Google.
+
+## Streaming read-aloud
 
 | Command | Effect |
 | --- | --- |
-| `/read-aloud` or `/vorlesen` | Open setup (first run) or the settings pane (provider, model, voice, speed, auth, Cloud project/location, fixed-sample preview, toggle). |
-| `/read-aloud toggle` or `/vorlesen toggle` | Turn spoken replies on or off for the current session without opening the pane. |
-| `/read-aloud 1.25` | Update playback speed (0.75×–2.5×). |
-| `/vorlesen tempo` | Show the current playback speed. |
+| `/read-aloud` or `/vorlesen` | Open the same settings as `/discuss-settings`, including a voice preview. |
+| `/read-aloud toggle` or `/vorlesen toggle` | Toggle speech for this session. Enabling it while idle also reads the last finished reply. |
+| `/read-aloud 1.25` | Set playback speed (0.75×–2.5×). |
+| `/vorlesen tempo` | Show the current speed. |
 
-Supported models are `gemini-3.8-flash-lite-tts` and `gemini-3.8-flash-tts`, with voices `Sulafat`, `Kore`, `Charon`, `Aoede`, `Puck`, and `Zephyr`.
+Both providers support `gemini-3.8-flash-lite-tts` and `gemini-3.8-flash-tts`. Voices: Sulafat, Kore, Charon, Aoede, Puck and Zephyr. Playback uses Windows PowerShell or macOS `afplay`, with best-effort Spotify pause and resume.
 
-Speech starts off in every new session and turns off automatically if you change the active provider or profile. While enabled, the extension sends cleaned, truncated reply text (fenced code removed, link URLs stripped, API key scrubbed if present) to your selected provider. Don't enable it for replies you don't want sent to Google. Playback is local on Windows (PowerShell) and macOS (`afplay`) with best-effort Spotify pause and resume. Starting another turn or turning speech off stops current playback.
+Speech starts off in every session. When enabled, it sends cleaned reply chunks to the selected provider as Pi writes, omitting fenced code and link URLs. Developer API TTS requests set `store: false`. Starting another turn stops playback. Changing the active profile turns speech off. Read-aloud stays quiet during a discussion.
 
 ## Development
 
-`npm test` exercises Markdown cleanup, mocked Gemini Developer API and Google Cloud requests (including no-fallback guarantees), settings validation and persistence, the settings pane flow, and macOS/platform playback logic. With Pi installed, `npm run smoke` packs and installs the extension (with `google-auth-library`) into an isolated directory and verifies that both commands load without a model or credentials. Real speech and audio playback require Windows or macOS and valid provider credentials.
+Run `npm ci --omit=peer` and `npm test`. With Pi installed globally, `npm run smoke` packs and installs the extension in a temporary directory and checks all six commands over Pi RPC. Tests use mock providers and local WebSockets. A real voice session requires microphone access and provider credentials.

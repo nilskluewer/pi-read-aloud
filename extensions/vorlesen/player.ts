@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -91,6 +91,63 @@ async function resumeMacosSpotify(env: NodeJS.ProcessEnv, spawnFn: SpawnFn) {
 	}
 }
 
+function runAfplay(wavePath: string, rate: number, signal: AbortSignal, env: NodeJS.ProcessEnv, spawnFn: SpawnFn) {
+	return new Promise<void>((resolve, reject) => {
+		const child = spawnFn("/usr/bin/afplay", macosPlayerArgs(wavePath, rate), { stdio: "ignore", env });
+		let timedOut = false;
+		const stop = () => { child.kill("SIGTERM"); };
+		const timer = setTimeout(() => {
+			timedOut = true;
+			child.kill("SIGTERM");
+		}, playbackTimeoutMs);
+		const cleanup = () => {
+			clearTimeout(timer);
+			signal.removeEventListener("abort", stop);
+		};
+		signal.addEventListener("abort", stop, { once: true });
+		child.once("error", () => {
+			cleanup();
+			reject(new Error("macOS-Wiedergabe konnte nicht gestartet werden."));
+		});
+		child.once("close", code => {
+			cleanup();
+			if (timedOut) reject(new Error("macOS-Wiedergabe hat zu lange gedauert."));
+			else if (signal.aborted || code === 0) resolve();
+			else reject(new Error("macOS konnte das Audio nicht abspielen."));
+		});
+	});
+}
+
+export async function playMacosStream(
+	wavePaths: AsyncIterable<string>,
+	rate: number,
+	signal: AbortSignal,
+	warn: (message: string) => void,
+	env: NodeJS.ProcessEnv = sanitizedEnv(),
+	spawnFn: SpawnFn = spawn,
+) {
+	signal.throwIfAborted();
+	let spotifyPaused = false;
+	let spotifyChecked = false;
+	try {
+		for await (const wavePath of wavePaths) {
+			signal.throwIfAborted();
+			if (!spotifyChecked) {
+				spotifyChecked = true;
+				const spotify = await pauseMacosSpotify(env, spawnFn);
+				spotifyPaused = spotify.paused;
+				if (spotify.failed) warn("Spotify ließ sich nicht pausieren.");
+				signal.throwIfAborted();
+			}
+			await runAfplay(wavePath, rate, signal, env, spawnFn);
+		}
+	} finally {
+		if (spotifyPaused && !(await resumeMacosSpotify(env, spawnFn))) {
+			warn("Spotify bitte von Hand fortsetzen.");
+		}
+	}
+}
+
 export async function playMacos(
 	wavePath: string,
 	rate: number,
@@ -99,89 +156,125 @@ export async function playMacos(
 	env: NodeJS.ProcessEnv = sanitizedEnv(),
 	spawnFn: SpawnFn = spawn,
 ) {
-	signal.throwIfAborted();
-	const spotify = await pauseMacosSpotify(env, spawnFn);
-	if (spotify.failed) warn("Spotify ließ sich nicht pausieren.");
-	try {
-		signal.throwIfAborted();
-		await new Promise<void>((resolve, reject) => {
-			const child = spawnFn("/usr/bin/afplay", macosPlayerArgs(wavePath, rate), { stdio: "ignore", env });
-			let timedOut = false;
-			const stop = () => { child.kill("SIGTERM"); };
-			const timer = setTimeout(() => {
-				timedOut = true;
-				child.kill("SIGTERM");
-			}, playbackTimeoutMs);
-			const cleanup = () => {
-				clearTimeout(timer);
-				signal.removeEventListener("abort", stop);
-			};
-			signal.addEventListener("abort", stop, { once: true });
-			child.once("error", () => {
-				cleanup();
-				reject(new Error("macOS-Wiedergabe konnte nicht gestartet werden."));
-			});
-			child.once("close", code => {
-				cleanup();
-				if (timedOut) reject(new Error("macOS-Wiedergabe hat zu lange gedauert."));
-				else if (signal.aborted || code === 0) resolve();
-				else reject(new Error("macOS konnte das Audio nicht abspielen."));
-			});
-		});
-	} finally {
-		if (spotify.paused && !(await resumeMacosSpotify(env, spawnFn))) {
-			warn("Spotify bitte von Hand fortsetzen.");
-		}
+	async function* single() {
+		yield wavePath;
 	}
+	await playMacosStream(single(), rate, signal, warn, env, spawnFn);
 }
 
-async function playWindows(
-	wavePath: string,
+function spawnWindowsPlayer(
+	args: string[],
 	stopPath: string,
-	rate: number,
 	signal: AbortSignal,
 	warn: (message: string) => void,
 	env: NodeJS.ProcessEnv,
 ) {
 	const stop = () => { void writeFile(stopPath, "").catch(() => {}); };
-	try {
-		signal.addEventListener("abort", stop, { once: true });
-		const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-		await new Promise<void>((resolve, reject) => {
-			const child = spawn(powershell, [
-				"-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-File", windowsPlayerFile,
-				"-WavePath", wavePath, "-StopPath", stopPath, "-OwnerId", String(process.pid), "-Rate", String(rate),
-			], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"], env });
-			let result = "";
-			child.stdout.setEncoding("utf8").on("data", chunk => { result += chunk; });
-			child.once("error", () => reject(new Error("Windows-Wiedergabe konnte nicht gestartet werden.")));
-			child.once("close", code => {
-				if (result.includes("spotify-pause-failed")) warn("Spotify ließ sich nicht pausieren.");
-				if (result.includes("spotify-resume-failed")) warn("Spotify bitte von Hand fortsetzen.");
-				if (code === 0) resolve();
-				else reject(new Error("Windows konnte das Audio nicht abspielen."));
-			});
+	signal.addEventListener("abort", stop, { once: true });
+	const powershell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+	return new Promise<void>((resolve, reject) => {
+		const child = spawn(powershell, [
+			"-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-File", windowsPlayerFile,
+			...args, "-StopPath", stopPath, "-OwnerId", String(process.pid),
+		], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"], env });
+		let result = "";
+		child.stdout.setEncoding("utf8").on("data", chunk => { result += chunk; });
+		child.once("error", () => reject(new Error("Windows-Wiedergabe konnte nicht gestartet werden.")));
+		child.once("close", code => {
+			if (result.includes("spotify-pause-failed")) warn("Spotify ließ sich nicht pausieren.");
+			if (result.includes("spotify-resume-failed")) warn("Spotify bitte von Hand fortsetzen.");
+			if (signal.aborted || code === 0) resolve();
+			else reject(new Error("Windows konnte das Audio nicht abspielen."));
 		});
-	} finally {
+	}).finally(() => {
 		signal.removeEventListener("abort", stop);
+	});
+}
+
+async function writeChunkAtomic(dir: string, index: number, wav: Buffer) {
+	const name = `${String(index).padStart(4, "0")}.wav`;
+	const tempPath = join(dir, `${name}.tmp`);
+	const finalPath = join(dir, name);
+	await writeFile(tempPath, wav);
+	await rename(tempPath, finalPath);
+	return finalPath;
+}
+
+async function playWindowsStream(
+	chunks: AsyncIterable<Buffer>,
+	rate: number,
+	signal: AbortSignal,
+	warn: (message: string) => void,
+	env: NodeJS.ProcessEnv,
+) {
+	let dir: string | undefined;
+	let playerDone: Promise<void> | undefined;
+	let index = 0;
+	try {
+		for await (const wav of chunks) {
+			signal.throwIfAborted();
+			const queueDir = dir ?? (dir = await mkdtemp(join(tmpdir(), "pi-vorlesen-")));
+			await writeChunkAtomic(queueDir, index++, wav);
+			signal.throwIfAborted();
+			if (!playerDone) {
+				playerDone = spawnWindowsPlayer(
+					["-QueueDir", queueDir, "-Rate", String(rate)],
+					join(queueDir, "stop"),
+					signal,
+					warn,
+					env,
+				);
+			}
+		}
+		if (dir && playerDone) {
+			await writeFile(join(dir, "done"), "");
+			await playerDone;
+		}
+	} catch (error) {
+		if (dir && playerDone) {
+			await writeFile(join(dir, "done"), "").catch(() => {});
+			await playerDone.catch(() => {});
+		}
+		throw error;
+	} finally {
+		if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
+	}
+}
+
+export async function playStream(
+	chunks: AsyncIterable<Buffer>,
+	rate: number,
+	signal: AbortSignal,
+	warn: (message: string) => void,
+) {
+	ensureSupportedPlatform();
+	signal.throwIfAborted();
+	const env = sanitizedEnv();
+	if (process.platform === "win32") {
+		await playWindowsStream(chunks, rate, signal, warn, env);
+		return;
+	}
+	let dir: string | undefined;
+	let index = 0;
+	async function* waveFiles() {
+		for await (const wav of chunks) {
+			signal.throwIfAborted();
+			const waveDir = dir ?? (dir = await mkdtemp(join(tmpdir(), "pi-vorlesen-")));
+			const wavePath = join(waveDir, `${String(index++).padStart(4, "0")}.wav`);
+			await writeFile(wavePath, wav);
+			yield wavePath;
+		}
+	}
+	try {
+		await playMacosStream(waveFiles(), rate, signal, warn, env);
+	} finally {
+		if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
 	}
 }
 
 export async function play(wav: Buffer, rate: number, signal: AbortSignal, warn: (message: string) => void) {
-	ensureSupportedPlatform();
-	signal.throwIfAborted();
-	const dir = await mkdtemp(join(tmpdir(), "pi-vorlesen-"));
-	const wavePath = join(dir, "answer.wav");
-	const env = sanitizedEnv();
-	try {
-		await writeFile(wavePath, wav);
-		signal.throwIfAborted();
-		if (process.platform === "win32") {
-			await playWindows(wavePath, join(dir, "stop"), rate, signal, warn, env);
-		} else {
-			await playMacos(wavePath, rate, signal, warn, env);
-		}
-	} finally {
-		await rm(dir, { recursive: true, force: true }).catch(() => {});
+	async function* single() {
+		yield wav;
 	}
+	await playStream(single(), rate, signal, warn);
 }
